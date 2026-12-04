@@ -8,6 +8,17 @@ The rules are in `AGENTS.md`. Codex reads it directly; `CLAUDE.md` imports it fo
 `.gemini/settings.json` points Gemini CLI to it. With any other assistant, ask it to read
 `AGENTS.md` first.
 
+## Message router
+
+`src/logic_agent_router/router.py` passes messages between a Designer, a Logic Agent and an Audit
+Agent in code, with no model orchestrating. The Logic Agent gets its definition unchanged
+from the sibling `logic-auditor` project, and a message reaches its recipient only on `go_signal: TRUE`.
+`Router(designer, logic, audit).run(task_id, task)` takes any three clients with the
+`AnalysisRequest -> AnalysisResponse` contract. Designer and Audit Agent are positions, not
+fixed identities: `designer_brief` and `audit_brief` may cast them differently in every run, or
+be left out. The protocol is described in
+[ADR-0004](docs/adr/0004-code-based-message-router.md).
+
 ## Install a delivered ZIP
 
 Ask an AI assistant with local filesystem and terminal access to follow the ZIP installation
