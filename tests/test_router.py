@@ -330,7 +330,9 @@ def test_a_malformed_message_never_reaches_the_gate() -> None:
 
 def test_an_unreadable_verdict_delivers_nothing() -> None:
     audit = ScriptedClient()
-    router = Router(ScriptedClient(DRAFT), ScriptedClient("Looks good."), audit)
+    router = Router(
+        ScriptedClient(DRAFT), ScriptedClient("Looks good."), audit, definition_path=DEFINITION
+    )
 
     with pytest.raises(ProtocolError):
         router.run("job-1", TASK)
