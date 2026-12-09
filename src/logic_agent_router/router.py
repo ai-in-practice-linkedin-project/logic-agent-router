@@ -5,6 +5,9 @@ Designer and Audit Agent name two positions, one that proposes and one that appr
 fixed identities. Only the Logic Agent has a definition.
 """
 
+from collections.abc import Callable
+from functools import partial
+from itertools import count
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -52,14 +55,14 @@ class Outcome(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    status: Literal["agreed", "k_limit", "version_limit"]
+    status: Literal["agreed"]
     version: int
-    agreed_proposal: str | None
+    agreed_proposal: str
     submissions: tuple[Submission, ...]
 
 
 class Router:
-    """Works on one proposal at a time, from the first draft to agreement or a limit."""
+    """Works on one proposal at a time, from the first draft to agreement."""
 
     def __init__(
         self,
@@ -68,16 +71,10 @@ class Router:
         audit: AnalysisClient,
         *,
         definition_path: Path = LOGIC_DEFINITION_PATH,
-        max_k: int = 5,
-        max_versions: int = 5,
     ) -> None:
-        if max_k < 1 or max_versions < 1:
-            raise ValueError("max_k and max_versions must be at least 1.")
         self._senders: dict[Sender, AnalysisClient] = {"designer": designer, "audit": audit}
         self._logic = logic
         self._definition = definition_path.read_text(encoding="utf-8")
-        self._max_k = max_k
-        self._max_versions = max_versions
 
     def run(
         self, task_id: str, task: str, *, designer_brief: str = "", audit_brief: str = ""
@@ -87,8 +84,9 @@ class Router:
         A brief says who an agent is in this run and reaches only that agent. Without one, the
         agent decides that for itself.
 
-        Agreement needs all of: the Audit Agent approves the current version, the approval
-        passes the gate, the Designer confirms that version, the confirmation passes the gate.
+        Agreement needs all of: the Audit Agent approves the current version, the Designer
+        confirms that version, the confirmation passes the gate. An approval skips the gate and
+        goes straight to the Designer, with nothing else, because the Designer has the proposal.
         """
         briefs: dict[Sender, str] = {"designer": designer_brief, "audit": audit_brief}
         log: list[Submission] = []
@@ -96,32 +94,25 @@ class Router:
         previous_review: Message | None = None
         proposal = self._send(task_id, "designer", briefs, prompts.first_proposal(task), log)
 
-        while proposal is not None:
+        while True:
             review = prompts.review(task, version, proposal, previous_review)
-            audit = self._send(task_id, "audit", briefs, review, log)
-            if audit is None:
-                break
+            audit = self._send(
+                task_id, "audit", briefs, review, log, skip_gate=partial(approves, version=version)
+            )
 
             approved = approves(audit, version)
-            if not approved and version == self._max_versions:
-                return _outcome("version_limit", version, log)
-
-            ask = prompts.confirmation if approved else prompts.revision
-            answer = ask(task, version, proposal, audit)
+            if approved:
+                answer = prompts.confirmation(version, audit)
+            else:
+                answer = prompts.revision(task, version, proposal, audit)
             reply = self._send(task_id, "designer", briefs, answer, log)
-            if reply is None:
-                break
             if approved and confirms(reply, version):
-                return _outcome("agreed", version, log, proposal)
-            if version == self._max_versions:
-                return _outcome("version_limit", version, log)
+                return _outcome(version, log, proposal)
 
             # Anything but an exact confirmation is a new version and voids the approval.
             version += 1
             proposal = reply
             previous_review = audit
-
-        return _outcome("k_limit", version, log)
 
     def _send(
         self,
@@ -130,19 +121,26 @@ class Router:
         briefs: dict[Sender, str],
         prompt: str,
         log: list[Submission],
-    ) -> Message | None:
+        skip_gate: Callable[[Message], bool] | None = None,
+    ) -> Message:
         """Take a new message from the sender through the gate.
 
-        Every new message starts at k = 1; k grows only when the Logic Agent fails it.
-        Returns the unchanged message once it passes, or None if it never does.
+        Every new message starts at k = 1; k grows only when the Logic Agent fails it, and has no
+        limit. Returns the unchanged message once it passes. A message for which `skip_gate` is
+        true is delivered without the gate and logged with an empty report.
         """
         previous: tuple[Message, LogicReport] | None = None
-        for k in range(1, self._max_k + 1):
+        for k in count(1):
             if previous is not None:
                 prompt = prompts.correction(k, *previous)
             trace = f"{task_id}:{len(log) + 1}"
             sent = prompts.briefed(briefs[sender], prompt)
             message = parse_message(_ask(self._senders[sender], f"{trace}:{sender}", sent))
+            if skip_gate is not None and skip_gate(message):
+                log.append(
+                    Submission(sender=sender, k=k, message=message.text, report="", delivered=True)
+                )
+                return message
             gate = prompts.gate(self._definition, k, message, previous)
             report = parse_report(_ask(self._logic, f"{trace}:logic", gate))
             log.append(
@@ -157,22 +155,17 @@ class Router:
             if report.go_signal:
                 return message
             previous = (message, report)
-        return None
+        raise AssertionError("unreachable: count() never ends")
 
 
 def _ask(client: AnalysisClient, task_id: str, prompt: str) -> str:
     return client.analyze(AnalysisRequest(task_id=task_id, input_text=prompt)).rationale
 
 
-def _outcome(
-    status: Literal["agreed", "k_limit", "version_limit"],
-    version: int,
-    log: list[Submission],
-    agreed: Message | None = None,
-) -> Outcome:
+def _outcome(version: int, log: list[Submission], agreed: Message) -> Outcome:
     return Outcome(
-        status=status,
+        status="agreed",
         version=version,
-        agreed_proposal=None if agreed is None else agreed.text,
+        agreed_proposal=agreed.text,
         submissions=tuple(log),
     )
