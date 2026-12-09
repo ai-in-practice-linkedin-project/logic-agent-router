@@ -50,13 +50,8 @@ def negotiate(
     designer: ScriptedClient,
     logic: ScriptedClient,
     audit: ScriptedClient,
-    *,
-    max_k: int = 5,
-    max_versions: int = 5,
 ) -> Outcome:
-    router = Router(
-        designer, logic, audit, max_k=max_k, max_versions=max_versions, definition_path=DEFINITION
-    )
+    router = Router(designer, logic, audit, definition_path=DEFINITION)
     outcome = router.run("job-1", TASK)
     assert (designer.unused, logic.unused, audit.unused) == (0, 0, 0)
     return outcome
@@ -64,7 +59,7 @@ def negotiate(
 
 def test_pass_delivers_every_message_unchanged() -> None:
     designer = ScriptedClient(DRAFT, CONFIRM_1)
-    logic = ScriptedClient(PASS, PASS, PASS)
+    logic = ScriptedClient(PASS, PASS)
     audit = ScriptedClient(APPROVE_1)
 
     outcome = negotiate(designer, logic, audit)
@@ -81,7 +76,7 @@ def test_pass_delivers_every_message_unchanged() -> None:
 def test_fail_returns_the_report_to_the_designer_only() -> None:
     rejected = message("it always works")
     designer = ScriptedClient(rejected, DRAFT, CONFIRM_1)
-    logic = ScriptedClient(FAIL, PASS, PASS, PASS)
+    logic = ScriptedClient(FAIL, PASS, PASS)
     audit = ScriptedClient(APPROVE_1)
 
     outcome = negotiate(designer, logic, audit)
@@ -94,9 +89,9 @@ def test_fail_returns_the_report_to_the_designer_only() -> None:
 
 
 def test_fail_returns_the_report_to_the_audit_agent() -> None:
-    rejected = message("it always works", "APPROVE v1")
+    rejected = message("it always works", "Looks fine.")
     designer = ScriptedClient(DRAFT, CONFIRM_1)
-    logic = ScriptedClient(PASS, FAIL, PASS, PASS)
+    logic = ScriptedClient(PASS, FAIL, PASS)
     audit = ScriptedClient(rejected, APPROVE_1)
 
     negotiate(designer, logic, audit)
@@ -108,8 +103,8 @@ def test_fail_returns_the_report_to_the_audit_agent() -> None:
 
 def test_k_grows_on_each_fail_and_restarts_for_a_new_message() -> None:
     designer = ScriptedClient(message("a"), message("b"), DRAFT, CONFIRM_1)
-    logic = ScriptedClient(FAIL, FAIL, PASS, FAIL, PASS, PASS)
-    audit = ScriptedClient(message("c", "APPROVE v1"), APPROVE_1)
+    logic = ScriptedClient(FAIL, FAIL, PASS, FAIL, PASS)
+    audit = ScriptedClient(message("c", "Looks fine."), APPROVE_1)
 
     outcome = negotiate(designer, logic, audit)
 
@@ -121,7 +116,8 @@ def test_k_grows_on_each_fail_and_restarts_for_a_new_message() -> None:
         ("audit", 2),
         ("designer", 1),
     ]
-    for submission, text in zip(outcome.submissions, logic.inputs, strict=True):
+    gated = [s for s in outcome.submissions if s.report]
+    for submission, text in zip(gated, logic.inputs, strict=True):
         assert f"\n\nk = {submission.k}\n\n" in text
     assert "k = 3" in designer.inputs[2]
 
@@ -129,7 +125,7 @@ def test_k_grows_on_each_fail_and_restarts_for_a_new_message() -> None:
 def test_a_new_version_after_an_objection_starts_at_k_1() -> None:
     second = message("draft two")
     designer = ScriptedClient(DRAFT, second, message("same text", "CONFIRM v2"))
-    logic = ScriptedClient(PASS, PASS, PASS, PASS, PASS)
+    logic = ScriptedClient(PASS, PASS, PASS, PASS)
     audit = ScriptedClient(OBJECTION, message("limit added", "APPROVE v2"))
 
     outcome = negotiate(designer, logic, audit)
@@ -145,7 +141,7 @@ def test_an_audit_finding_after_a_correction_is_answered_at_k_1() -> None:
     designer = ScriptedClient(
         message("always works"), DRAFT, second, message("same text", "CONFIRM v2")
     )
-    logic = ScriptedClient(FAIL, PASS, PASS, PASS, PASS, PASS)
+    logic = ScriptedClient(FAIL, PASS, PASS, PASS, PASS)
     audit = ScriptedClient(OBJECTION, message("fine now", "APPROVE v2"))
 
     outcome = negotiate(designer, logic, audit)
@@ -164,32 +160,34 @@ def test_an_audit_finding_after_a_correction_is_answered_at_k_1() -> None:
 
 def test_a_rewrite_sent_in_reply_to_a_fail_is_still_a_re_send() -> None:
     rewrite = message("a different claim")
-    designer = ScriptedClient(message("always works"), rewrite)
-    logic = ScriptedClient(FAIL, FAIL)
+    designer = ScriptedClient(message("always works"), rewrite, CONFIRM_1)
+    logic = ScriptedClient(FAIL, PASS, PASS)
+    audit = ScriptedClient(APPROVE_1)
 
-    outcome = negotiate(designer, logic, ScriptedClient(), max_k=2)
+    outcome = negotiate(designer, logic, audit)
 
-    assert [s.k for s in outcome.submissions] == [1, 2]
+    assert [s.k for s in outcome.submissions][:2] == [1, 2]
     assert message("always works") in logic.inputs[1]
     assert rewrite in logic.inputs[1]
 
 
-def test_k_limit_ends_the_proposal_without_delivery() -> None:
-    designer = ScriptedClient(message("a"), message("b"))
-    logic = ScriptedClient(FAIL, FAIL)
-    audit = ScriptedClient()
+def test_k_has_no_limit_and_ends_only_when_the_logic_agent_passes() -> None:
+    drafts = [message(f"draft {n}") for n in range(1, 9)]
+    designer = ScriptedClient(*drafts, CONFIRM_1)
+    logic = ScriptedClient(*[FAIL] * 7, PASS, PASS)
+    audit = ScriptedClient(APPROVE_1)
 
-    outcome = negotiate(designer, logic, audit, max_k=2)
+    outcome = negotiate(designer, logic, audit)
 
-    assert outcome.status == "k_limit"
-    assert outcome.agreed_proposal is None
-    assert audit.inputs == []
+    assert [s.k for s in outcome.submissions] == [1, 2, 3, 4, 5, 6, 7, 8, 1, 1]
+    assert outcome.status == "agreed"
+    assert outcome.agreed_proposal == drafts[-1]
 
 
 def test_logic_agent_gets_the_unchanged_definition_and_only_its_context() -> None:
     corrected = message("sometimes works")
     designer = ScriptedClient(message("always works"), corrected, CONFIRM_1)
-    logic = ScriptedClient(FAIL, PASS, PASS, PASS)
+    logic = ScriptedClient(FAIL, PASS, PASS)
     audit = ScriptedClient(APPROVE_1)
 
     negotiate(designer, logic, audit)
@@ -206,7 +204,7 @@ def test_logic_agent_gets_the_unchanged_definition_and_only_its_context() -> Non
 
 def test_correction_call_carries_only_the_message_and_the_report() -> None:
     designer = ScriptedClient(message("always works"), DRAFT, CONFIRM_1)
-    logic = ScriptedClient(FAIL, PASS, PASS, PASS)
+    logic = ScriptedClient(FAIL, PASS, PASS)
     audit = ScriptedClient(APPROVE_1)
 
     negotiate(designer, logic, audit)
@@ -218,7 +216,7 @@ def test_correction_call_carries_only_the_message_and_the_report() -> None:
 
 def test_the_router_gives_the_two_agents_no_identity() -> None:
     designer = ScriptedClient(message("always works"), DRAFT, CONFIRM_1)
-    logic = ScriptedClient(FAIL, PASS, PASS, PASS)
+    logic = ScriptedClient(FAIL, PASS, PASS)
     audit = ScriptedClient(APPROVE_1)
 
     negotiate(designer, logic, audit)
@@ -230,7 +228,7 @@ def test_the_router_gives_the_two_agents_no_identity() -> None:
 
 def test_each_run_can_cast_the_two_agents_differently() -> None:
     designer = ScriptedClient(message("always works"), DRAFT, CONFIRM_1, DRAFT, CONFIRM_1)
-    logic = ScriptedClient(FAIL, PASS, PASS, PASS, PASS, PASS, PASS)
+    logic = ScriptedClient(FAIL, PASS, PASS, PASS, PASS)
     audit = ScriptedClient(APPROVE_1, APPROVE_1)
     router = Router(designer, logic, audit, definition_path=DEFINITION)
 
@@ -248,7 +246,7 @@ def test_each_run_can_cast_the_two_agents_differently() -> None:
 
 def test_agreement_needs_approval_and_confirmation_of_the_same_version() -> None:
     designer = ScriptedClient(DRAFT, CONFIRM_1)
-    logic = ScriptedClient(PASS, PASS, PASS)
+    logic = ScriptedClient(PASS, PASS)
     audit = ScriptedClient(APPROVE_1)
 
     outcome = negotiate(designer, logic, audit)
@@ -258,44 +256,50 @@ def test_agreement_needs_approval_and_confirmation_of_the_same_version() -> None
     assert outcome.agreed_proposal == DRAFT
 
 
-def test_approval_that_fails_the_gate_does_not_count() -> None:
-    designer = ScriptedClient(DRAFT)
-    logic = ScriptedClient(PASS, FAIL)
+def test_an_approval_skips_the_gate_and_carries_nothing_else() -> None:
+    designer = ScriptedClient(DRAFT, CONFIRM_1)
+    logic = ScriptedClient(PASS, PASS)
     audit = ScriptedClient(APPROVE_1)
 
-    outcome = negotiate(designer, logic, audit, max_k=1)
+    outcome = negotiate(designer, logic, audit)
 
-    assert outcome.status == "k_limit"
-    assert len(designer.inputs) == 1
+    assert len(logic.inputs) == 2
+    assert not any(APPROVE_1 in text for text in logic.inputs)
+    assert [s.report for s in outcome.submissions if s.sender == "audit"] == [""]
+    assert APPROVE_1 in designer.inputs[1]
+    assert TASK not in designer.inputs[1]
+    assert DRAFT not in designer.inputs[1]
 
 
 def test_confirmation_that_fails_the_gate_does_not_count() -> None:
-    designer = ScriptedClient(DRAFT, CONFIRM_1)
-    logic = ScriptedClient(PASS, PASS, FAIL)
+    designer = ScriptedClient(DRAFT, CONFIRM_1, CONFIRM_1)
+    logic = ScriptedClient(PASS, FAIL, PASS)
     audit = ScriptedClient(APPROVE_1)
 
-    outcome = negotiate(designer, logic, audit, max_k=1)
+    outcome = negotiate(designer, logic, audit)
 
-    assert outcome.status == "k_limit"
-    assert outcome.agreed_proposal is None
+    assert [s.delivered for s in outcome.submissions] == [True, True, False, True]
+    assert [s.k for s in outcome.submissions] == [1, 1, 1, 2]
+    assert outcome.status == "agreed"
 
 
 @pytest.mark.parametrize("result", ["CONFIRM v2", "CONFIRM v1 with one change", "APPROVE v1"])
 def test_anything_but_confirming_that_version_is_not_agreement(result: str) -> None:
-    designer = ScriptedClient(DRAFT, message("reply", result))
+    reply = message("reply", result)
+    designer = ScriptedClient(DRAFT, reply, message("same text", "CONFIRM v2"))
     logic = ScriptedClient(PASS, PASS, PASS)
-    audit = ScriptedClient(APPROVE_1)
+    audit = ScriptedClient(APPROVE_1, message("fine", "APPROVE v2"))
 
-    outcome = negotiate(designer, logic, audit, max_versions=1)
+    outcome = negotiate(designer, logic, audit)
 
-    assert outcome.status == "version_limit"
-    assert outcome.agreed_proposal is None
+    assert outcome.version == 2
+    assert outcome.agreed_proposal == reply
 
 
 def test_revising_instead_of_confirming_voids_the_approval() -> None:
     second = message("draft two")
     designer = ScriptedClient(DRAFT, second, message("same text", "CONFIRM v2"))
-    logic = ScriptedClient(PASS, PASS, PASS, PASS, PASS)
+    logic = ScriptedClient(PASS, PASS, PASS)
     audit = ScriptedClient(APPROVE_1, message("still fine", "APPROVE v2"))
 
     outcome = negotiate(designer, logic, audit)
@@ -306,14 +310,15 @@ def test_revising_instead_of_confirming_voids_the_approval() -> None:
 
 
 def test_approval_of_another_version_is_not_approval() -> None:
-    designer = ScriptedClient(DRAFT)
-    logic = ScriptedClient(PASS, PASS)
-    audit = ScriptedClient(message("old text", "APPROVE v7"))
+    second = message("draft two")
+    designer = ScriptedClient(DRAFT, second, message("same text", "CONFIRM v2"))
+    logic = ScriptedClient(PASS, PASS, PASS, PASS)
+    audit = ScriptedClient(message("old text", "APPROVE v7"), message("fine", "APPROVE v2"))
 
-    outcome = negotiate(designer, logic, audit, max_versions=1)
+    outcome = negotiate(designer, logic, audit)
 
-    assert outcome.status == "version_limit"
-    assert len(designer.inputs) == 1
+    assert outcome.version == 2
+    assert outcome.agreed_proposal == second
 
 
 def test_a_malformed_message_never_reaches_the_gate() -> None:
@@ -338,14 +343,3 @@ def test_an_unreadable_verdict_delivers_nothing() -> None:
         router.run("job-1", TASK)
 
     assert audit.inputs == []
-
-
-def test_limits_must_be_positive() -> None:
-    with pytest.raises(ValueError):
-        Router(
-            ScriptedClient(),
-            ScriptedClient(),
-            ScriptedClient(),
-            max_k=0,
-            definition_path=DEFINITION,
-        )

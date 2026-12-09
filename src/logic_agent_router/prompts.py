@@ -82,15 +82,16 @@ def revision(task: str, version: int, proposal: Message, reply: Message) -> str:
     )
 
 
-def confirmation(task: str, version: int, proposal: Message, reply: Message) -> str:
-    return _answer_to_proposal(
-        f"Proposal v{version} was approved.\n"
-        f"To confirm exactly this version, make the whole RESULT section: CONFIRM v{version}\n"
-        f"Any other answer is read as proposal v{version + 1}, so send it in full.",
-        task,
-        version,
-        proposal,
-        reply,
+def confirmation(version: int, approval: Message) -> str:
+    """Designer after an approval: only the approval, because the Designer has the proposal."""
+    return "\n\n".join(
+        [
+            f"Proposal v{version} was approved.\n"
+            f"To confirm exactly this version, make the whole RESULT section: CONFIRM v{version}\n"
+            f"Any other answer is read as proposal v{version + 1}, so send it in full.",
+            MESSAGE_FORMAT,
+            _block("APPROVAL", approval.text),
+        ]
     )
 
 
