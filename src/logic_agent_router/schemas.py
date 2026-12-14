@@ -7,7 +7,7 @@ class AnalysisRequest(BaseModel):
     """Validated input payload sent to an LLM pipeline."""
 
     task_id: str = Field(..., min_length=1, description="Unique identifier for tracing.")
-    input_text: str = Field(..., min_length=1, max_length=10_000)
+    input_text: str = Field(..., min_length=1)
 
 
 class AnalysisResponse(BaseModel):
