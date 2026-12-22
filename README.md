@@ -18,15 +18,6 @@ from the sibling `logic-auditor` project, and a message reaches its recipient on
 fixed identities: `designer_brief` and `audit_brief` may cast them differently in every run, or
 be left out.
 
-## Install a delivered ZIP
-
-Ask an AI assistant with local filesystem and terminal access to follow the ZIP installation
-section of `AGENTS.md` directly from the archive, before extraction. The project is installed
-beside the ZIP; after successful verification the original ZIP is moved to the local `release/`
-directory. Each project has its own Git repository. The mandatory Environment and GitHub
-preflight in `AGENTS.md` covers missing tools, authentication and the mandatory
-Gitleaks CLI history scan before any push. The scanner requires no license key.
-
 ## Development
 
 ```powershell
