@@ -1,57 +1,76 @@
-"""Commands for a chat session: `start` a run, then `step` through it."""
+"""Commands for a chat session: `start`, `step` and `next` carry a run; `protect` guards it."""
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
-from logic_agent_router.record import RecordError, start, step
+from logic_agent_router.protect import protect
+from logic_agent_router.record import RecordError, next_point, start, step
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="logic_agent_router")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    begin = commands.add_parser("start", help="create a run record and print the first step")
-    for name in ("task-file", "start-question-file", "start-answer-file"):
-        begin.add_argument(f"--{name}", type=Path, required=True)
-    begin.add_argument("--point", type=int, required=True)
-    begin.add_argument("--points", type=int, required=True)
+    begin = commands.add_parser(
+        "start", help="open a run with the texts given on standard input and print the first step"
+    )
+    begin.add_argument("--sources", choices=("yes", "no"), required=True)
     for name in ("designer-model", "logic-model", "audit-model"):
         begin.add_argument(f"--{name}", required=True)
-    for name in ("designer-brief-file", "audit-brief-file"):
-        begin.add_argument(f"--{name}", type=Path)
 
     advance = commands.add_parser(
         "step", help="record the answer given on standard input and print the next step"
     )
-    advance.add_argument("--run", type=Path, required=True)
+    advance.add_argument("--run", required=True)
     advance.add_argument("--agent-id")
+
+    following = commands.add_parser(
+        "next", help="add the next point of the task, given on standard input, to the run"
+    )
+    following.add_argument("--run", required=True)
+
+    guard = commands.add_parser(
+        "protect", help="Windows: let every account only read the register and add to it"
+    )
+    guard.add_argument("--data", type=Path)
 
     args = parser.parse_args(argv)
     try:
         if args.command == "start":
             output = start(
-                task_file=args.task_file,
-                start_question_file=args.start_question_file,
-                start_answer_file=args.start_answer_file,
-                point=args.point,
-                points=args.points,
+                texts=_texts(sys.stdin.buffer.read()),
+                sources=args.sources == "yes",
                 models={
                     "designer": args.designer_model,
                     "logic": args.logic_model,
                     "audit": args.audit_model,
                 },
-                designer_brief_file=args.designer_brief_file,
-                audit_brief_file=args.audit_brief_file,
             )
-        else:
+        elif args.command == "step":
             answer = sys.stdin.buffer.read().decode("utf-8-sig") if args.agent_id else ""
             output = step(args.run, args.agent_id, answer)
+        elif args.command == "next":
+            output = next_point(args.run, _texts(sys.stdin.buffer.read()))
+        else:
+            output = protect(args.data)
     except RecordError as refusal:
         _print(f"REFUSED: {refusal}")
         return 1
     _print(output)
     return 0
+
+
+def _texts(raw: bytes) -> dict[str, object]:
+    """The texts of `start` or of `next`: one JSON object on standard input."""
+    try:
+        texts = json.loads(raw.decode("utf-8-sig"))
+    except ValueError as error:
+        raise RecordError("standard input is not a JSON object") from error
+    if not isinstance(texts, dict):
+        raise RecordError("standard input is not a JSON object")
+    return texts
 
 
 def _print(text: str) -> None:

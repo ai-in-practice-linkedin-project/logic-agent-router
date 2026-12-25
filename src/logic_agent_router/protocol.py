@@ -5,7 +5,8 @@ import re
 from pydantic import BaseModel, ConfigDict
 
 _SECTION_NAMES = ("PROOF", "ACTION", "RESULT")
-_SECTION_HEADER = re.compile(rf"^({'|'.join(_SECTION_NAMES)}):", re.MULTILINE)
+_JUSTIFICATION = "JUSTIFICATION"
+_SECTION_HEADER = re.compile(rf"^({'|'.join((*_SECTION_NAMES, _JUSTIFICATION))}):", re.MULTILINE)
 
 
 class ProtocolError(ValueError):
@@ -13,7 +14,11 @@ class ProtocolError(ValueError):
 
 
 class Message(BaseModel):
-    """A PROOF / ACTION / RESULT message. `text` is the verbatim original."""
+    """A PROOF / ACTION / RESULT message. `text` is the verbatim original.
+
+    `justification` is the fourth section, which only an approval has (ADR-0014): None when the
+    message has no such section, and its text, which may be empty, when it has one.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -21,6 +26,7 @@ class Message(BaseModel):
     proof: str
     action: str
     result: str
+    justification: str | None = None
 
 
 class LogicReport(BaseModel):
@@ -33,19 +39,27 @@ class LogicReport(BaseModel):
 
 
 def parse_message(text: str) -> Message:
-    """Require the sections PROOF, ACTION and RESULT, once each, in order and non-empty."""
+    """Require the sections PROOF, ACTION and RESULT, once each, in order and non-empty.
+
+    A section JUSTIFICATION may follow them, once. Whether a message must or must not have it
+    depends on whether it is an approval, which the router decides.
+    """
     headers = list(_SECTION_HEADER.finditer(text))
     found = tuple(header.group(1) for header in headers)
-    if found != _SECTION_NAMES or text[: headers[0].start()].strip():
+    if found not in (_SECTION_NAMES, (*_SECTION_NAMES, _JUSTIFICATION)) or (
+        text[: headers[0].start()].strip()
+    ):
         raise ProtocolError("A message must consist of PROOF:, ACTION: and RESULT: sections.")
 
     ends = [header.start() for header in headers[1:]] + [len(text)]
-    proof, action, result = (
+    proof, action, result, *rest = (
         text[header.end() : end].strip() for header, end in zip(headers, ends, strict=True)
     )
     if not (proof and action and result):
         raise ProtocolError("PROOF, ACTION and RESULT must not be empty.")
-    return Message(text=text, proof=proof, action=action, result=result)
+    return Message(
+        text=text, proof=proof, action=action, result=result, justification=next(iter(rest), None)
+    )
 
 
 def parse_report(text: str) -> LogicReport:
