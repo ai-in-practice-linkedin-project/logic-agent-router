@@ -8,11 +8,28 @@ a file of their own for each run. The owner plans a second auditor that will lat
 answers of the Logic Agent and of the Audit Agent across runs, and does not want a growing number of files.
 
 ## Decision
-Decisions of the owner. Beside the shared register there is one shared file of conversations. Every run adds its
-lines to it: its start, every text the router built, every answer and the agreement. Every line names its run. A
-line names its sender and its addressee, always and only these two, each as an agent with its id, and k, the
-attempt number that the router counted. What follows a statement is a new line; no line is filled in later. A
-command takes the state of its run from the end of the file and never assumes that the last line is its own.
+Decisions of the owner. Each has its reason.
+
+1. Beside the shared register there is one shared file of conversations. Every run adds its lines to it: its start,
+   every text the router built, every answer and the agreement.
+   **Why:** the owner plans a second auditor that examines the decisions and the answers of the Logic Agent and of
+   the Audit Agent across runs, and it needs the conversations in one place. One file also ends the growing number
+   of files (ADR-0009).
+2. Every line names its run.
+   **Why:** several chats add to the same file at the same time, so the lines of one run lie between those of
+   others.
+3. A line names its sender and its addressee, always and only these two, each as an agent with its id.
+   **Why:** with the two ids in every line the map of the process can be read line after line. A third field for
+   an intermediary would never hold anything: a statement always has one sender and one addressee.
+4. A line holds k, the attempt number that the router counted.
+   **Why:** an agent cannot be relied on to send back the k it was given, so k is written by the script that
+   counts it.
+5. What follows a statement is a new line; no line is filled in later.
+   **Why:** the files are only added to (ADR-0009), and filling in an earlier line would rewrite it.
+6. A command takes the state of its run from the end of the file and never assumes that the last line is its own.
+   **Why:** the file grows with every run, and reading it whole at every step would load the disk more and more,
+   while an open run is recent and its lines lie near the end. The last line may belong to another run that writes
+   at the same moment.
 
 ## Consequences
 The data folder holds two files, `register.jsonl` and `conversations.jsonl`, and no file for a single run. A

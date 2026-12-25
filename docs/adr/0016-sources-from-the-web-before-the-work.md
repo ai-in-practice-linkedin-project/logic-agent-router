@@ -16,20 +16,34 @@ sub-agent an objective, an output format, guidance on tools and sources, and cle
 https://www.anthropic.com/engineering/multi-agent-research-system).
 
 ## Decision
-Decisions of the owner.
+Decisions of the owner. Each has its reason.
 
 1. At the start of a run the user is asked whether sources of knowledge are to be looked for on the web. The
    question is part of the one question of the start, with the split and the models. The default is yes.
+   **Why:** a search costs time and tokens, and not every task needs one, so the user decides. The default is yes
+   because an auditor gets acquainted with what is publicly known before talking about a subject (decision 2).
 2. With yes, the work begins with a separate agent, the Searcher. It searches the web and gives the links with a
    short description of each source. It does not solve the task and does not judge it.
+   **Why:** every auditor, a human one too, gets acquainted with the publicly available knowledge on a subject
+   before talking about it. A separate agent does the searching so that the Designer and the Audit Agent do not
+   spend their own budget on it, as Anthropic's guidance recommends: a sub-agent explores and returns a condensed
+   result. Solving and judging stay with the agents whose statements go through the gate.
 3. The Searcher's model is Haiku. It is fixed, and the user is not asked for it.
-4. The Searcher's effort is medium, also fixed. Anthropic's guide for Claude Haiku 5.5 says that at low effort the
-   model is more likely to skip a search or to stop early, that medium is the default and the level to start from,
-   and that high suits longer work; higher levels are worth their cost only where a gain is measured
+   **Why:** finding links and describing them is simple work in volume, which the smallest and cheapest model of
+   the family is for. It is fixed so that the start needs no further question.
+4. The Searcher's effort is medium, also fixed.
+   **Why:** Anthropic's guide for Claude Haiku 5.5 says that at low effort the model is more likely to skip a
+   search or to stop early, that medium is the default and the level to start from, and that the higher levels are
+   worth their cost only where a gain is measured
    (https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-haiku-5-5).
 5. The Designer and the Audit Agent get acquainted with the Searcher's list first. During the work, when their
    statement touches a topic that the sources cover, they read the source in depth and propose the best standard.
+   **Why:** a page read in full by every agent is paid for whether it is used or not, and the trials above show
+   how unreliable reading in bulk is. A list of links with short descriptions is light, and a page is loaded when
+   the work needs it, which is what Anthropic's guidance recommends.
 6. An agent may open a page itself when the human allows it.
+   **Why:** opening a page reaches outside the project, and what stands on it is someone else's text. Whether an
+   agent may reach for it is for the human to decide.
 
 ## Consequences
 `start` needs the answer as `--sources yes` or `--sources no` and refuses without it. With yes, a point begins

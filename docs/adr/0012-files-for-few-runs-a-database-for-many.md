@@ -11,14 +11,19 @@ about 30 MB for 100, about 3 GB for 10 000 (estimates from two recorded runs of 
 an index on the run id fetches one run directly, whatever the number of runs.
 
 ## Decision
-Strategic decision of the owner. The files stay. With the limited number of processes that use the router at the
-same time on one computer, the load on disk and memory is marginal. Use by many processes at once requires a move
-to a database.
+Strategic decisions of the owner. Each has its reason.
 
-The file of conversations is read in pieces of 64 KB. Measured on two recorded runs, one piece holds 4 to 6 whole
-lines in the typical case and between 1 and 9 in all cases (a text for an agent has about 16 KB, an answer about
-3 KB), so a whole run takes about five reads. The size is not a window that the lines of a run must fit into: the
-script reads as many pieces as it needs.
+1. The files stay.
+   **Why:** with the limited number of processes that use the router at the same time on one computer, the load on
+   disk and memory is marginal.
+2. Use by many processes at once requires a move to a database.
+   **Why:** one step reads what all runs have added since its own run started, and that grows with the number of
+   open runs, to about 3 GB for 10 000. A database with an index on the run id fetches one run directly.
+3. The file of conversations is read in pieces of 64 KB.
+   **Why:** a piece of that size holds enough lines for a step to need few reads. Measured on two recorded runs,
+   one piece holds 4 to 6 whole lines in the typical case and between 1 and 9 in all cases (a text for an agent has
+   about 16 KB, an answer about 3 KB), so a whole run takes about five reads. The size is not a window that the
+   lines of a run must fit into: the script reads as many pieces as it needs.
 
 ## Consequences
 The layout of a line (run, step, k, sender, addressee, text) is the layout of a row of a table, so a later move to

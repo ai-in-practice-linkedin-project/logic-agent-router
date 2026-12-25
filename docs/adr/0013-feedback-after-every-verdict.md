@@ -10,15 +10,19 @@ report, and the addressee got the message without it. A report with the verdict 
 and no reasons, so the record of a run could show that a message passed but not why.
 
 ## Decision
-Strategic decision of the owner. Feedback is given always: the reasons of the Logic Agent travel with every
-verdict, the positive one as well as the negative one. A pass is justified, which means it carries its proof; there
-is always a proof. Who receives a message that passed the Logic Agent has the duty to analyse it according to its
-instructions and may then at most carry it out or examine it further.
+Strategic decisions of the owner. Each has its reason.
 
-## Why
-A verdict without reasons cannot be audited: neither the owner nor a later auditor of the Logic Agent can tell a
-pass that was examined from a pass that was waved through. An agent that is told nothing after a pass has nothing
-to learn from and repeats what it already had.
+1. Feedback is given always: the reasons of the Logic Agent travel with every verdict, the positive one as well as
+   the negative one.
+   **Why:** an agent that is told nothing after a pass has nothing to learn from and repeats what it already had.
+   In the recorded run nobody was told anything after a pass.
+2. A pass is justified, which means it carries its proof; there is always a proof.
+   **Why:** a verdict without reasons cannot be audited: neither the owner nor a later auditor of the Logic Agent
+   can tell a pass that was examined from a pass that was waved through.
+3. Who receives a message that passed the Logic Agent has the duty to analyse it according to its instructions and
+   may then at most carry it out or examine it further.
+   **Why:** a message that passed is sound in its logic, so its addressee has no ground to set it aside unread or
+   to reject it without an examination. What is left to do with it is to act on it or to look into it further.
 
 ## Consequences
 The router hands the report of the Logic Agent on after a pass as it does after a rejection: to the addressee

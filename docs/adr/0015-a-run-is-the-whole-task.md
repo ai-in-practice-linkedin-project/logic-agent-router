@@ -9,13 +9,18 @@ user "before every run", and nothing said what a run is. The user asks once to h
 Logic Agent and expects one piece of work, with one question at its beginning.
 
 ## Decision
-Decisions of the owner.
+Decisions of the owner. Each has its reason.
 
 1. A run is the whole task: from the sentence that asks for the examination with the Logic Agent to the end of the
    conversation in that chat.
+   **Why:** the user asks once to have a subject examined, and that is all he says; for him the work that follows
+   is one piece. The old rule asked "before every run", and nobody could say what a run was.
 2. What is chosen at the start of the run stays for the whole run. The agent that is the Designer stays the
    Designer, in the setting chosen at the start, unless the user orders a change.
+   **Why:** an agent that stays knows the earlier points of the task. And a choice that the user made is his: it
+   is not made again for him and not asked for again; only he changes it.
 3. The user is asked once, at the start of the run.
+   **Why:** every further question stops the work and waits for the user, who has already said what he wants.
 
 ## Consequences
 `start` opens a run with its first point and takes no point number any more. The new command `next` adds the

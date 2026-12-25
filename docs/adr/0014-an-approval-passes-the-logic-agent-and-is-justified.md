@@ -9,14 +9,21 @@ any other message. It could also say next to nothing: the three sections with "A
 the agent answered, not that it examined anything.
 
 ## Decision
-Decisions of the owner.
+Decisions of the owner. Each has its reason.
 
-1. An approval of the Audit Agent goes through the Logic Agent like every other message. It reaches the Designer
-   only after a pass. Its attempt number starts at 1 and grows by one only when the Logic Agent rejects it and the
-   Audit Agent sends it again.
-2. A message in which the Audit Agent approves has four sections. After PROOF, ACTION and RESULT comes
-   JUSTIFICATION: the reason for the approval, which is the result of the audit. An audit cannot be a bare "OK",
-   because then nothing shows that the agent examined anything.
+1. An approval of the Audit Agent goes through the Logic Agent like every other message and reaches the Designer
+   only after a pass.
+   **Why:** an approval can be completely illogical, like any other message, and it is the message that ends the
+   run. Until now it was the only message that nobody judged.
+2. Its attempt number starts at 1 and grows by one only when the Logic Agent rejects it and the Audit Agent sends
+   it again.
+   **Why:** this is the rule for k of every message, and an approval is now a message like the others.
+3. A message in which the Audit Agent approves has four sections. After PROOF, ACTION and RESULT comes
+   JUSTIFICATION: the reason for the approval, which is the result of the audit.
+   **Why:** an audit cannot be a bare "OK", because then nothing shows that the model examined anything.
+4. The Logic Agent definition is not changed for this.
+   **Why:** the reports of the Logic Agent will be audited by a second Logic Agent, and that is the safeguard on
+   that side. Here only the router has to change.
 
 ## Consequences
 The router has no way around the Logic Agent any more: every message is judged. A run that ends at once now takes
