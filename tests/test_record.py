@@ -1,9 +1,10 @@
 """Tests of the commands that let the router script carry a run from a chat session.
 
 `start` opens a run and prints the first text to deliver. `step` takes one answer on standard
-input and prints the next text. Here the commands are called the way a terminal calls them, with
-arguments, with bytes on standard input and with the printed output read back. Every run lives in
-a temporary folder; no model and no network is used.
+input and prints the next text. `next` adds the following point of the task to the run. Here the
+commands are called the way a terminal calls them, with arguments, with bytes on standard input
+and with the printed output read back. Every run lives in a temporary folder; no model and no
+network is used.
 
 Words used below. Standard input is the stream through which a command gets what is typed or piped
 into it. A command ends with a number, its exit code: 0 for success, 1 for a refusal, 2 for a wrong
@@ -36,14 +37,19 @@ import pytest
 
 from logic_agent_router.__main__ import main
 from logic_agent_router.protect import restrict
-from logic_agent_router.record import RecordError, _append, start, step
+from logic_agent_router.record import RecordError, _append, next_point, start, step
 
 DEFINITION_FILE = Path(__file__).parent / "fixtures" / "definition_stub.md"
 TASK = "Choose a retry policy for the nightly job."
-START_QUESTION = "One run or a split into points? Which model for each of the three agents?"
-START_ANSWER = "One run. The model of this conversation for all three agents."
+SECOND_TASK = "Choose who is told when the nightly job fails twice."
+START_QUESTION = "A split into points? Which model for each agent? Sources from the web?"
+START_ANSWER = "Two points. The model of this conversation for all three agents. No sources."
 MODELS = {"designer": "model-for-designer", "logic": "model-for-logic", "audit": "model-for-audit"}
-AGENTS = {"designer": "agent-d", "logic": "agent-l", "audit": "agent-a"}
+AGENTS = {"designer": "agent-d", "logic": "agent-l", "audit": "agent-a", "research": "agent-r"}
+SOURCES = (
+    "1. https://example.org/retries - Retry guidance, Example Standards Body, 2025. It says "
+    "that a retry needs an upper limit. It covers the limit of retries.\n"
+)
 OPEN_STEP_LINES = ["RUN", "STEP", "POSITION", "MODEL", "AGENT", "TEXT"]
 
 REPORT_CLEAN = (
@@ -64,8 +70,9 @@ def message(proof: str, result: str) -> str:
 DRAFT = message("The log shows that one retry repaired both failures in March.", "No restart.")
 SECOND = message("The log shows that one retry repaired both failures; one is the limit.", "None.")
 OBJECTION = message("The proposal names no upper limit of retries.", "Add an upper limit.")
-APPROVE_1 = message("The proposal names its limit of retries.", "APPROVE v1")
-APPROVE_2 = message("The proposal names its limit of retries.", "APPROVE v2")
+JUSTIFICATION = "JUSTIFICATION: The limit of retries was compared with the failures in the log.\n"
+APPROVE_1 = message("The proposal names its limit of retries.", "APPROVE v1") + JUSTIFICATION
+APPROVE_2 = message("The proposal names its limit of retries.", "APPROVE v2") + JUSTIFICATION
 CONFIRM_1 = message("The approved text is the text that was proposed.", "CONFIRM v1")
 CONFIRM_2 = message("The approved text is the text that was proposed.", "CONFIRM v2")
 
@@ -126,8 +133,7 @@ class Chat:
             partial(start, data=self.data, definition_path=DEFINITION_FILE),
         )
         arguments: dict[str, str | None] = {
-            "--point": "1",
-            "--points": "1",
+            "--sources": "no",
             "--designer-model": MODELS["designer"],
             "--logic-model": MODELS["logic"],
             "--audit-model": MODELS["audit"],
@@ -145,6 +151,15 @@ class Chat:
             if value is not None:
                 line += [name, value]
         return self.command(line, json.dumps(given).encode("utf-8") if stdin is None else stdin)
+
+    def next_point(self, run: str, texts: Mapping[str, object] | None = None) -> tuple[int, str]:
+        """Call `next` for the run, with the texts as the JSON object on standard input."""
+        self.monkeypatch.setattr(
+            "logic_agent_router.__main__.next_point",
+            partial(next_point, data=self.data, definition_path=DEFINITION_FILE),
+        )
+        given = {"task": SECOND_TASK} if texts is None else dict(texts)
+        return self.command(["next", "--run", run], json.dumps(given).encode("utf-8"))
 
     def step(
         self, run: str, agent: str | None = None, answer: bytes | None = b""
@@ -201,10 +216,12 @@ def play(
     chat: Chat,
     answers: Mapping[str, list[str]],
     at_each_open_step: Callable[[str], None] = lambda run: None,
+    *,
+    sources: str = "no",
 ) -> Played:
     """Start a run and answer every open step from `answers` until the run is agreed."""
     left = {position: list(texts) for position, texts in answers.items()}
-    code, printed = chat.start()
+    code, printed = chat.start({"--sources": sources})
     assert code == 0, printed
     run = fields(printed)["RUN"]
     turns: list[Turn] = []
@@ -259,7 +276,7 @@ def checksum(content: bytes) -> str:
 
 SHORTEST_RUN = {
     "designer": [DRAFT, CONFIRM_1],
-    "logic": [REPORT_CLEAN, REPORT_CLEAN],
+    "logic": [REPORT_CLEAN, REPORT_CLEAN, REPORT_CLEAN],
     "audit": [APPROVE_1],
 }
 
@@ -270,12 +287,14 @@ SHORTEST_RUN = {
 def test_start_with_every_input_opens_the_run_and_prints_the_first_text(chat: Chat) -> None:
     """Proof: The owner's rule says that a run from a chat begins with the command `start`, which
     needs the task, the question put to the user, the user's answer, a model for each of the
-    three positions and a point number, and that the text to deliver is printed in the output.
+    three positions and the answer whether sources are looked for on the web, and that the text
+    to deliver is printed in the output.
     The code that carries it is the function `start` in `src/logic_agent_router/record.py`,
     called by `main` in `src/logic_agent_router/__main__.py`.
 
-    Logic: The test calls `start` with every input, for point 2 of 3. It reads the exit code and
-    the printed lines. The first step of every run is the Designer's first proposal, so the
+    Logic: The test calls `start` with every input and the answer "no" for sources. It reads the
+    exit code and the printed lines. Without a search the first step is the Designer's first
+    proposal, so the
     output must name the Designer, the model chosen for the Designer and no agent yet, and it
     must carry the whole text for the Designer, which holds the task.
 
@@ -286,9 +305,10 @@ def test_start_with_every_input_opens_the_run_and_prints_the_first_text(chat: Ch
     Expected result: The exit code is 0. The output has the lines RUN, STEP, POSITION, MODEL and
     AGENT and then TEXT, with step 1, position "designer", the Designer's model and the agent
     "NEW". The text holds the task and ends the output with one added line break. The record of
-    the run lies in the temporary data folder and its first line names point 2 of 3.
+    the run lies in the temporary data folder and its first line says that no sources are
+    looked for.
     """
-    code, printed = chat.start({"--point": "2", "--points": "3"})
+    code, printed = chat.start()
     open_step = fields(printed)
 
     assert code == 0
@@ -298,7 +318,7 @@ def test_start_with_every_input_opens_the_run_and_prints_the_first_text(chat: Ch
     assert TASK in open_step["TEXT"]
     assert printed.endswith("\nTEXT:\n" + open_step["TEXT"] + "\n")
     head = record(chat, open_step["RUN"])[0]
-    assert (head["point"], head["points"]) == (2, 3)
+    assert (head["sources"], head["searcher"]) == (False, None)
 
 
 def test_start_refuses_when_a_required_input_is_missing_and_creates_nothing(chat: Chat) -> None:
@@ -341,66 +361,32 @@ def test_start_refuses_when_a_required_input_is_missing_and_creates_nothing(chat
         assert not chat.data.exists(), (changes, texts)
 
 
-def test_start_accepts_a_point_number_only_inside_the_number_of_points(chat: Chat) -> None:
-    """Proof: The owner's rule says that `start` refuses a point number outside the number of
-    points. The code that carries it is the comparison `1 <= point <= points` in the function
-    `start` in `src/logic_agent_router/record.py`.
-
-    Logic: The test calls `start` with point numbers on both sides of each edge: 0 of 3, 4 of 3
-    and 1 of 0 lie outside, while 1 of 1, 1 of 3 and 3 of 3 lie inside. It reads the exit code,
-    the output and the data folder each time. Only the values directly at the edges show whether
-    the comparison is exact.
-
-    Justification: Without this test the first or the last point of a problem could be refused,
-    or a run could begin for a point that the problem does not have, and the record would number
-    it wrongly.
-
-    Expected result: The three calls outside end with the exit code 1, print the line "REFUSED:
-    missing input: a point number between 1 and the number of points" and create nothing. The
-    three calls inside end with the exit code 0 and their records hold the given point number and
-    number of points.
-    """
-    for point, points in (("0", "3"), ("4", "3"), ("1", "0")):
-        code, printed = chat.start({"--point": point, "--points": points})
-
-        assert (code, printed) == (
-            1,
-            "REFUSED: missing input: a point number between 1 and the number of points\n",
-        ), (point, points)
-        assert not chat.data.exists(), (point, points)
-
-    for point, points in (("1", "1"), ("1", "3"), ("3", "3")):
-        code, printed = chat.start({"--point": point, "--points": points})
-
-        assert code == 0, (point, points)
-        head = record(chat, fields(printed)["RUN"])[0]
-        assert (head["point"], head["points"]) == (int(point), int(points))
-
-
 def test_start_refuses_a_command_line_that_leaves_a_required_argument_out(chat: Chat) -> None:
     """Proof: The owner's rule says that `start` refuses without a model for each position or
-    without a point number. On the command line an input can also be absent because its argument
-    is not written at all. The code that carries it is the list of required arguments of the
-    command `start` in `main` in `src/logic_agent_router/__main__.py`.
+    without the answer whether sources are looked for on the web. On the command line an input
+    can also be absent because its argument is not written at all. The code that carries it is
+    the list of required arguments of the command `start` in `main` in
+    `src/logic_agent_router/__main__.py`.
 
-    Logic: The test calls `start` five times and leaves out a different one of the five required
-    arguments each time: the point number, the number of points and the three models. It reads
-    the exit code, the output and the data folder.
+    Logic: The test calls `start` four times and leaves out a different one of the four required
+    arguments each time: the answer about sources and the three models. A fifth call gives an
+    answer about sources that is neither "yes" nor "no". It reads the exit code, the output and
+    the data folder.
 
     Justification: The three first tests of `start` always write every argument and only empty
     the value behind it. Without this test an argument could be made optional, and a run could
-    begin with a default model or a default point number that the user never chose.
+    begin with a default model or with a search that the user never chose.
 
     Expected result: Every call ends with the exit code 2, which is the code of the command line
     for wrong usage, prints no step in its output and creates no data folder.
     """
-    required = ["--point", "--points", "--designer-model", "--logic-model", "--audit-model"]
+    required = ["--sources", "--designer-model", "--logic-model", "--audit-model"]
 
-    for name in required:
-        code, printed = chat.start({name: None})
+    for changes in [{name: None} for name in required] + [{"--sources": "maybe"}]:
+        code, printed = chat.start(changes)
 
-        assert (code, printed) == (2, ""), name
-        assert not chat.data.exists(), name
+        assert (code, printed) == (2, ""), changes
+        assert not chat.data.exists(), changes
 
 
 def test_start_takes_its_texts_only_as_one_json_object_on_standard_input(chat: Chat) -> None:
@@ -518,17 +504,21 @@ def test_step_carries_a_whole_run_with_answers_on_standard_input_and_texts_in_th
     for the answer, and the chat would have to let models read and write files, which the owner
     ruled out. An answer could also be lost or altered between standard input and the next text.
 
-    Expected result: The steps are numbered 1 to 5 and ask the Designer, the Logic Agent, the
-    Audit Agent, the Designer and the Logic Agent, each with the model chosen for its position.
-    Every output has only the lines RUN, STEP, POSITION, MODEL, AGENT and TEXT. The Logic Agent's
-    text holds the Designer's proposal, the Audit Agent's text holds it too, the Designer's
-    second text holds the approval and the Logic Agent's second text holds the confirmation.
-    After the fifth answer the output says "STATUS: agreed" and "VERSION: 1".
+    Expected result: The steps are numbered 1 to 6 and ask the Designer, the Logic Agent, the
+    Audit Agent, the Logic Agent, the Designer and the Logic Agent, each with the model chosen
+    for its position. Every output has only the lines RUN, STEP, POSITION, MODEL, AGENT and
+    TEXT. The Logic Agent's first text holds the Designer's proposal, the Audit Agent's text
+    holds it too, the Logic Agent's second text and the Designer's second text hold the
+    approval, and the Logic Agent's third text holds the confirmation. After the sixth answer
+    the output says "STATUS: agreed" and "VERSION: 1".
     """
     played = play(chat, SHORTEST_RUN)
     turns = played.turns
 
-    assert [turn.position for turn in turns] == ["designer", "logic", "audit", "designer", "logic"]
+    assert [turn.position for turn in turns] == [
+        *["designer", "logic", "audit"],
+        *["logic", "designer", "logic"],
+    ]
     for number, turn in enumerate(turns, start=1):
         open_step = fields(turn.printed)
         assert list(open_step) == OPEN_STEP_LINES
@@ -537,7 +527,8 @@ def test_step_carries_a_whole_run_with_answers_on_standard_input_and_texts_in_th
     assert DRAFT in turns[1].text
     assert DRAFT in turns[2].text
     assert APPROVE_1 in turns[3].text
-    assert CONFIRM_1 in turns[4].text
+    assert APPROVE_1 in turns[4].text
+    assert CONFIRM_1 in turns[5].text
     closing = fields(played.closing)
     assert (closing["STATUS"], closing["VERSION"]) == ("agreed", "1")
 
@@ -573,7 +564,9 @@ def test_step_keeps_one_agent_for_each_position_and_one_position_for_each_agent(
     assert (code, printed) == (1, "REFUSED: agent agent-d holds another position in this run\n")
     assert files_of(chat.data) == before
 
-    printed = give(chat, run, ("logic", REPORT_CLEAN), ("audit", APPROVE_1))
+    printed = give(
+        chat, run, ("logic", REPORT_CLEAN), ("audit", APPROVE_1), ("logic", REPORT_CLEAN)
+    )
     assert (fields(printed)["POSITION"], fields(printed)["AGENT"]) == ("designer", "agent-d")
 
     before = files_of(chat.data)
@@ -716,7 +709,7 @@ def test_result_is_the_agreed_proposal_unchanged_and_is_printed_not_filed(chat: 
         chat,
         {
             "designer": [DRAFT, second, CONFIRM_2],
-            "logic": [REPORT_CLEAN, REPORT_CLEAN, REPORT_CLEAN, REPORT_CLEAN],
+            "logic": [REPORT_CLEAN] * 5,
             "audit": [OBJECTION, APPROVE_2],
         },
     )
@@ -731,24 +724,25 @@ def test_result_is_the_agreed_proposal_unchanged_and_is_printed_not_filed(chat: 
     assert sorted(files_of(chat.data)) == ["conversations.jsonl", "register.jsonl"]
 
 
-def test_agreement_is_not_recorded_before_all_three_conditions_are_met(chat: Chat) -> None:
+def test_agreement_is_not_recorded_before_all_its_conditions_are_met(chat: Chat) -> None:
     """Proof: The owner's rule says that the result exists only after agreement: the Audit Agent
-    approves, the Designer confirms and the confirmation passes the Logic Agent. The code that
+    approves, the approval passes the Logic Agent, the Designer confirms and the confirmation
+    passes the Logic Agent. The code that
     carries it is the function `_advance` in `src/logic_agent_router/record.py`, which adds the
     line of agreement to the run's record and to the register only when the router's run returns
     an outcome and not while a step is still open.
 
     Logic: The run takes the long way: a proposal that the Logic Agent rejects, an objection of
     the Audit Agent, a second proposal, an approval and a confirmation that the Logic Agent
-    rejects once. Before every one of the thirteen answers the test reads the run's record and the
-    register. The moments that matter most are those after the approval and after the rejected
-    confirmation, when two of the three conditions of agreement are already met.
+    rejects once. Before every one of the fourteen answers the test reads the run's record and
+    the register. The moments that matter most are those after the approval and after the
+    rejected confirmation, when all conditions of agreement but the last are already met.
 
     Justification: Without this test the agreement could be written as soon as a proposal passes
     the Logic Agent or as soon as the Audit Agent approves, and a chat or a reader of the
     register would take for agreed a result that was never confirmed.
 
-    Expected result: At none of the thirteen open steps does the run's record hold a line of
+    Expected result: At none of the fourteen open steps does the run's record hold a line of
     agreement, and the register holds only the line of the start. After the last answer the last
     line of the run's record is the agreement, and the register holds the start and the agreement.
     """
@@ -763,6 +757,7 @@ def test_agreement_is_not_recorded_before_all_three_conditions_are_met(chat: Cha
                 REPORT_CLEAN,
                 REPORT_CLEAN,
                 REPORT_CLEAN,
+                REPORT_CLEAN,
                 REPORT_FAILED,
                 REPORT_CLEAN,
             ],
@@ -773,7 +768,7 @@ def test_agreement_is_not_recorded_before_all_three_conditions_are_met(chat: Cha
         ),
     )
 
-    assert seen == [(False, ["start"])] * 13
+    assert seen == [(False, ["start"])] * 14
     assert events(record(chat, played.run))[-1] == "agreed"
     assert events(lines(chat.data / "register.jsonl")) == ["start", "agreed"]
 
@@ -794,10 +789,10 @@ def test_record_holds_every_text_and_every_answer_of_the_run(chat: Chat) -> None
     differ from what the agents really got and wrote, and an audit of the run would rest on a
     record that does not show the run.
 
-    Expected result: The record has twelve lines: the start, then for each of the five steps the
+    Expected result: The record has fourteen lines: the start, then for each of the six steps the
     printed text and the typed answer, letter for letter, and the agreement. The first line
     holds the task, the start question and the user's answer as given, the three models and the
-    point number. Every answer names its step and the position and agent it comes from. The
+    choice about sources. Every answer names its step and the position and agent it comes from. The
     agreement names version 1 and holds the agreed proposal. Every time carries its time zone.
     """
     played = play(chat, SHORTEST_RUN)
@@ -806,8 +801,8 @@ def test_record_holds_every_text_and_every_answer_of_the_run(chat: Chat) -> None
     texts = [entry for entry in entries if entry["event"] == "text"]
     answers = [entry for entry in entries if entry["event"] == "answer"]
 
-    assert [entry["event"] for entry in entries] == ["start", *["text", "answer"] * 5, "agreed"]
-    assert (head["run"], head["point"], head["points"]) == (played.run, 1, 1)
+    assert [entry["event"] for entry in entries] == ["start", *["text", "answer"] * 6, "agreed"]
+    assert (head["run"], head["sources"]) == (played.run, False)
     assert (head["task"], head["start_question"], head["start_answer"]) == (
         TASK,
         START_QUESTION,
@@ -843,17 +838,18 @@ def test_every_line_of_a_conversation_names_its_sender_its_addressee_and_k(chat:
     required sections, then sends a proposal. The Logic Agent first sends a report without a
     verdict, then rejects the proposal, then passes the corrected one. The Audit Agent objects,
     the Designer sends a second proposal, the Audit Agent approves it, the Designer confirms and
-    the Logic Agent passes the confirmation. The test reads the thirteen answer lines of the run
-    and the thirteen lines of the texts and compares sender, addressee and k with the way the
-    statement really took. No answer in this run names a k of its own.
+    the Logic Agent passes the approval and the confirmation. The test reads the fourteen answer
+    lines of the run and the fourteen lines of the texts and compares sender, addressee and k
+    with the way the statement really took. No answer in this run names a k of its own.
 
     Justification: Without this test a line could name the wrong addressee, could say that an
-    approval went to the Logic Agent although it goes directly to the Designer, or could say that
+    approval went directly to the Designer although it goes to the Logic Agent first, or could
+    say that
     a rejected statement reached the other agent, and an audit of the conversations would judge
     the agents on ways their statements never took.
 
     Expected result: A statement of the Designer or of the Audit Agent goes to the Logic Agent.
-    The approval goes directly to the Designer. After a rejection the Logic Agent's report sends
+    The approval does so as well. After a rejection the Logic Agent's report sends
     the statement back to its author, after a pass on to the other agent. An answer without the
     sections, a report without a verdict and the last report, after which comes the agreement,
     go to nobody. An agent that has not answered yet has no id in the line; from its first answer
@@ -872,7 +868,7 @@ def test_every_line_of_a_conversation_names_its_sender_its_addressee_and_k(chat:
         {
             "designer": ["No sections here.", message("It always works.", "None."), DRAFT]
             + [SECOND, CONFIRM_2],
-            "logic": ["No verdict here.", REPORT_FAILED] + [REPORT_CLEAN] * 4,
+            "logic": ["No verdict here.", REPORT_FAILED] + [REPORT_CLEAN] * 5,
             "audit": [OBJECTION, APPROVE_2],
         },
     )
@@ -891,9 +887,10 @@ def test_every_line_of_a_conversation_names_its_sender_its_addressee_and_k(chat:
         (8, 1, who("logic"), who("designer")),
         (9, 1, who("designer"), who("logic")),
         (10, 1, who("logic"), who("audit")),
-        (11, 1, who("audit"), who("designer")),
-        (12, 1, who("designer"), who("logic")),
-        (13, 1, who("logic"), None),
+        (11, 1, who("audit"), who("logic")),
+        (12, 1, who("logic"), who("designer")),
+        (13, 1, who("designer"), who("logic")),
+        (14, 1, who("logic"), None),
     ]
     fields_of_an_answer = ["run", "event", "step", "k", "time", "from", "to", "answer"]
     assert all(list(entry) == fields_of_an_answer for entry in answers)
@@ -910,8 +907,9 @@ def test_every_line_of_a_conversation_names_its_sender_its_addressee_and_k(chat:
         (9, who("designer")),
         (10, who("logic")),
         (11, who("audit")),
-        (12, who("designer")),
-        (13, who("logic")),
+        (12, who("logic")),
+        (13, who("designer")),
+        (14, who("logic")),
     ]
     assert all(list(entry) == ["run", "event", "step", "k", "to", "text"] for entry in texts)
     assert events(entries)[-1] == "agreed"
@@ -942,7 +940,8 @@ def test_register_gets_a_line_for_the_start_that_leads_to_the_run_and_says_who_s
 
     Expected result: The register has one line. It is a start and names the run, and the file of
     conversations holds the start of that run. Its title is the first line of the task
-    that holds text. It names the session, the folder of the call, the point number, the models,
+    that holds text. It names the session, the folder of the call, the choice about sources, the
+    models,
     the name and the checksum of the definition file, and it has an entry for the repository of
     the call, the version of the router, the account and the computer. Its time carries a time
     zone.
@@ -960,7 +959,7 @@ def test_register_gets_a_line_for_the_start_that_leads_to_the_run_and_says_who_s
     assert events(record(chat, run)) == ["start", "text"]
     assert entry["title"] == "Choose a retry policy."
     assert (entry["session"], entry["folder"]) == ("session-of-this-chat", str(Path.cwd()))
-    assert (entry["point"], entry["points"], entry["models"]) == (1, 1, MODELS)
+    assert (entry["sources"], entry["searcher"], entry["models"]) == (False, None, MODELS)
     assert entry["definition"] == {
         "file": DEFINITION_FILE.name,
         "sha256": checksum(DEFINITION_FILE.read_bytes()),
@@ -987,7 +986,7 @@ def test_register_gets_a_line_for_the_agreement_with_the_checksum_of_the_record(
     finished run could add another line of agreement.
 
     Expected result: The register has two lines, the start and the agreement, both for this run.
-    The agreement names version 1 and five steps, and its checksum is the checksum of the run's
+    The agreement names version 1 and six steps, and its checksum is the checksum of the run's
     lines as they lie in the file of conversations. Asking for the state again changes neither
     file.
     """
@@ -999,7 +998,7 @@ def test_register_gets_a_line_for_the_agreement_with_the_checksum_of_the_record(
         ("agreed", played.run),
     ]
     agreed = register[1]
-    assert (agreed["version"], agreed["steps"]) == (1, 5)
+    assert (agreed["version"], agreed["steps"]) == (1, 6)
     conversations = (chat.data / "conversations.jsonl").read_bytes().splitlines(keepends=True)
     assert agreed["sha256"] == checksum(
         b"".join(line for line in conversations if json.loads(line)["run"] == played.run)
@@ -1046,8 +1045,8 @@ def test_register_and_conversations_are_one_for_all_runs_and_only_grow(chat: Cha
     assert after_second_start[0].startswith(after_first_start[0])
     assert after_second_start[1].startswith(after_first_start[1])
 
-    give(chat, first, ("logic", REPORT_CLEAN), ("audit", APPROVE_1), ("designer", CONFIRM_1))
-    give(chat, first, ("logic", REPORT_CLEAN))
+    give(chat, first, ("logic", REPORT_CLEAN), ("audit", APPROVE_1), ("logic", REPORT_CLEAN))
+    give(chat, first, ("designer", CONFIRM_1), ("logic", REPORT_CLEAN))
     assert register.read_bytes().startswith(after_second_start[0])
     assert conversations.read_bytes().startswith(after_second_start[1])
 
@@ -1058,9 +1057,9 @@ def test_register_and_conversations_are_one_for_all_runs_and_only_grow(chat: Cha
         ("agreed", first),
     ]
     assert first != second
-    assert events(record(chat, first)) == ["start", *["text", "answer"] * 5, "agreed"]
+    assert events(record(chat, first)) == ["start", *["text", "answer"] * 6, "agreed"]
     assert events(record(chat, second)) == ["start", "text"]
-    assert len(lines(conversations)) == 12 + 2
+    assert len(lines(conversations)) == 14 + 2
     assert sorted(files_of(chat.data)) == ["conversations.jsonl", "register.jsonl"]
 
 
@@ -1113,7 +1112,7 @@ def test_run_is_read_from_the_end_of_the_file_by_its_name_and_only_back_to_its_s
     fit into one piece, or could go on reading to the beginning of the file at every step.
 
     Expected result: Each run is agreed on its own proposal, not on the other's. The record of
-    each run holds its twelve lines, from its start to its agreement, in order. The line that
+    each run holds its fourteen lines, from its start to its agreement, in order. The line that
     lies before the start of the first run is not part of what the command reads for that run:
     the run reaches agreement although that line is not a line of a run at all.
     """
@@ -1132,8 +1131,10 @@ def test_run_is_read_from_the_end_of_the_file_by_its_name_and_only_back_to_its_s
     give(chat, first, ("designer", DRAFT))
     give(chat, second, ("designer", other_draft), ("logic", REPORT_CLEAN))
     give(chat, first, ("logic", REPORT_CLEAN), ("audit", APPROVE_1))
-    give(chat, second, ("audit", APPROVE_1), ("designer", CONFIRM_1))
-    closing_first = give(chat, first, ("designer", CONFIRM_1), ("logic", REPORT_CLEAN))
+    give(chat, second, ("audit", APPROVE_1), ("logic", REPORT_CLEAN), ("designer", CONFIRM_1))
+    closing_first = give(
+        chat, first, ("logic", REPORT_CLEAN), ("designer", CONFIRM_1), ("logic", REPORT_CLEAN)
+    )
     closing_second = give(chat, second, ("logic", REPORT_CLEAN))
 
     assert fields(closing_first)["RESULT"] == DRAFT
@@ -1142,7 +1143,7 @@ def test_run_is_read_from_the_end_of_the_file_by_its_name_and_only_back_to_its_s
     entries = [json.loads(line) for line in whole]
     for run in (first, second):
         own = [entry for entry in entries if entry["run"] == run]
-        assert events(own) == ["start", *["text", "answer"] * 5, "agreed"]
+        assert events(own) == ["start", *["text", "answer"] * 6, "agreed"]
     assert chat.step(first) == (0, closing_first)
 
 
@@ -1241,3 +1242,301 @@ def test_protected_files_can_be_read_and_added_to_but_not_rewritten_or_removed(
             assert [entry["run"] for entry in lines(path)] == ["first", "second"]
     finally:
         subprocess.run(["icacls", str(data), "/reset", "/T", "/Q"], capture_output=True, check=True)
+
+
+# --- 11. A run is the whole task -------------------------------------------------------------
+
+
+def test_next_adds_the_following_point_to_the_same_run_and_keeps_its_agents(chat: Chat) -> None:
+    """Proof: The owner's architectural decision (ADR-0015) says that a run is the whole task,
+    from the sentence that asks for the Logic Agent to the end of the conversation in that chat,
+    and that the agents and the settings chosen at its start stay. The code that carries it is
+    the function `next_point` in `src/logic_agent_router/record.py`, called by the command `next`
+    in `src/logic_agent_router/__main__.py`, and the loop over the points in `_replay`.
+
+    Logic: The test plays the first point of a run to its agreement, gives the second point with
+    `next` and plays it to its agreement with the same three agents. It reads the first output
+    of the second point, the record of the run and the register.
+
+    Justification: Without this test a second point could open a new run with new agents, so
+    that the settings the user chose once would be asked for again, or the second point could
+    get the task of the first one.
+
+    Expected result: `next` ends with the exit code 0 and prints step 7 of the same run for the
+    Designer, with the Designer's model and the agent that answered in the first point, and
+    with the second task and not the first one. After six more steps the output says "STATUS:
+    agreed". The record holds one start, the agreement on point 1, the line of point 2 with its
+    task, and the agreement on point 2. The register holds one start and two agreements, which
+    name points 1 and 2.
+    """
+    played = play(chat, SHORTEST_RUN)
+    run = played.run
+
+    code, printed = chat.next_point(run)
+    open_step = fields(printed)
+    closing = give(
+        chat,
+        run,
+        ("designer", SECOND),
+        ("logic", REPORT_CLEAN),
+        ("audit", APPROVE_1),
+        ("logic", REPORT_CLEAN),
+        ("designer", CONFIRM_1),
+        ("logic", REPORT_CLEAN),
+    )
+
+    assert code == 0
+    assert list(open_step) == OPEN_STEP_LINES
+    assert (open_step["RUN"], open_step["STEP"], open_step["POSITION"]) == (run, "7", "designer")
+    assert (open_step["MODEL"], open_step["AGENT"]) == (MODELS["designer"], AGENTS["designer"])
+    assert SECOND_TASK in open_step["TEXT"]
+    assert TASK not in open_step["TEXT"]
+    assert fields(closing)["STATUS"] == "agreed"
+    assert fields(closing)["RESULT"] == SECOND
+    entries = record(chat, run)
+    one_point = ["text", "answer"] * 6 + ["agreed"]
+    assert events(entries) == ["start", *one_point, "point", *one_point]
+    assert [entry["point"] for entry in entries if entry["event"] == "agreed"] == [1, 2]
+    point = next(entry for entry in entries if entry["event"] == "point")
+    assert (point["point"], point["task"]) == (2, SECOND_TASK)
+    register = lines(chat.data / "register.jsonl")
+    assert [(entry["event"], entry.get("point")) for entry in register] == [
+        ("start", None),
+        ("agreed", 1),
+        ("agreed", 2),
+    ]
+
+
+def test_next_refuses_before_the_agreement_and_without_a_task_and_adds_nothing(
+    chat: Chat,
+) -> None:
+    """Proof: The owner's rule says that the work is strictly linear, point after point, and the
+    decision on the run (ADR-0015) says that `next` gives the following point after an
+    agreement. The code that carries it is the comparison of the agreements with the points and
+    the check of the task in the function `next_point` in `src/logic_agent_router/record.py`.
+
+    Logic: The test starts a run and calls `next` while the first point is still open. Then it
+    plays the first point to its agreement and calls `next` three times with a wrong input: no
+    task, a task of blanks only, and a text that `next` does not know. A last call names a run
+    that does not exist. After every call the test reads the exit code, the output and both
+    files.
+
+    Justification: Without this test two points of one run could be open at the same time, so
+    that an answer could be counted for the wrong point, or a point without a task could be
+    recorded.
+
+    Expected result: Every call ends with the exit code 1 and prints one line that begins with
+    "REFUSED:" and says why: point 1 is not agreed yet, the task is missing, the input is
+    unknown, or there is no such run. After every call both files are what they were before it.
+    """
+    code, printed = chat.start()
+    run = fields(printed)["RUN"]
+    before = files_of(chat.data)
+
+    code, printed = chat.next_point(run)
+
+    assert (code, printed) == (1, "REFUSED: point 1 is not agreed yet\n")
+    assert files_of(chat.data) == before
+
+    give(chat, run, *[(turn.position, turn.answer) for turn in shortest_turns()])
+    before = files_of(chat.data)
+    cases: list[tuple[str, dict[str, object], str]] = [
+        (run, {}, "missing input: the task"),
+        (run, {"task": " \n"}, "missing input: the task"),
+        (run, {"task": SECOND_TASK, "designer_brief": "Another brief."}, "unknown input: "),
+        ("20260101-000000-0123abcd", {"task": SECOND_TASK}, "no run 20260101-000000-0123abcd"),
+    ]
+    for name, texts, reason in cases:
+        code, printed = chat.next_point(name, texts)
+
+        assert code == 1, texts
+        assert printed.startswith(f"REFUSED: {reason}"), texts
+        assert printed.count("\n") == 1, texts
+        assert files_of(chat.data) == before, texts
+
+
+def test_step_waits_for_the_next_point_after_an_agreement_and_keeps_the_agents_in_it(
+    chat: Chat,
+) -> None:
+    """Proof: The owner's decision on the run (ADR-0015) says that the agents chosen at the start
+    of a run stay for the whole task, unless the user orders a change, which is a new run. The
+    code that carries it is the function `step` in `src/logic_agent_router/record.py`: it reads
+    the agents from all answers of the run, of every point, and it takes no answer while no
+    point is open.
+
+    Logic: The test plays the first point to its agreement and gives an answer although no point
+    is open. Then it gives the second point and answers its first step with an agent that is not
+    the Designer of the run, and after that with the Designer of the run.
+
+    Justification: Without this test an answer could be recorded between two points, where it
+    belongs to no step, or a new agent could take a position in a later point, so that the
+    run would no longer be the work of the agents the user chose.
+
+    Expected result: The answer between the points is refused with the exit code 1 and the line
+    "REFUSED: the point is agreed; `next` gives the next point", and both files stay unchanged.
+    The answer of the other agent is refused with "REFUSED: designer is agent agent-d in this
+    run". The answer of the Designer of the run is taken, and the next output asks the Logic
+    Agent of the run.
+    """
+    run = play(chat, SHORTEST_RUN).run
+    before = files_of(chat.data)
+
+    code, printed = chat.step(run, AGENTS["designer"], SECOND.encode("utf-8"))
+
+    assert (code, printed) == (1, "REFUSED: the point is agreed; `next` gives the next point\n")
+    assert files_of(chat.data) == before
+
+    code, printed = chat.next_point(run)
+    assert code == 0, printed
+    code, printed = chat.step(run, "agent-x", SECOND.encode("utf-8"))
+
+    assert (code, printed) == (1, "REFUSED: designer is agent agent-d in this run\n")
+
+    code, printed = chat.step(run, AGENTS["designer"], SECOND.encode("utf-8"))
+
+    assert code == 0
+    assert (fields(printed)["POSITION"], fields(printed)["AGENT"]) == ("logic", AGENTS["logic"])
+
+
+def shortest_turns() -> list[Turn]:
+    """The six answers of the shortest run, in the order in which the router asks for them."""
+    order = ["designer", "logic", "audit", "logic", "designer", "logic"]
+    left = {position: list(texts) for position, texts in SHORTEST_RUN.items()}
+    return [Turn("", position, "", left[position].pop(0)) for position in order]
+
+
+# --- 12. Sources from the web ----------------------------------------------------------------
+
+
+def test_start_with_sources_begins_with_the_searcher_on_its_fixed_model_and_effort(
+    chat: Chat,
+) -> None:
+    """Proof: The owner's architectural decision (ADR-0016) says that the user is asked once, at
+    the start, whether sources are looked for on the web, and that with "yes" the work begins
+    with the Searcher, whose model is Haiku and whose effort is medium, both fixed. The code
+    that carries it is the argument `--sources` of `start` in
+    `src/logic_agent_router/__main__.py` and, in `src/logic_agent_router/record.py`, the
+    constant `SEARCHER`, the function `start` and the function `_advance`.
+
+    Logic: The test calls `start` with the answer "yes". It reads the printed lines, the first
+    line of the record and the line of the register.
+
+    Justification: Without this test a run could begin with the Designer although the user asked
+    for sources, the Searcher could run on a model or an effort that nobody decided, or the
+    record could not show later whether a run had sources.
+
+    Expected result: The exit code is 0. The output has the lines RUN, STEP, POSITION, MODEL,
+    EFFORT and AGENT and then TEXT, with step 1, the position "research", the model "haiku", the
+    effort "medium" and the agent "NEW". The text holds the task and the date of the start. The
+    first line of the record and the line of the register both say that sources are looked for
+    and name the model and the effort of the Searcher.
+    """
+    code, printed = chat.start({"--sources": "yes"})
+    open_step = fields(printed)
+
+    assert code == 0
+    assert list(open_step) == ["RUN", "STEP", "POSITION", "MODEL", "EFFORT", "AGENT", "TEXT"]
+    assert (open_step["STEP"], open_step["POSITION"]) == ("1", "research")
+    assert (open_step["MODEL"], open_step["EFFORT"]) == ("haiku", "medium")
+    assert open_step["AGENT"] == "NEW"
+    head = record(chat, open_step["RUN"])[0]
+    assert TASK in open_step["TEXT"]
+    assert f"The current date is {head['time'][:10]}." in open_step["TEXT"]
+    searcher = {"model": "haiku", "effort": "medium"}
+    assert (head["sources"], head["searcher"]) == (True, searcher)
+    entry = lines(chat.data / "register.jsonl")[0]
+    assert (entry["sources"], entry["searcher"]) == (True, searcher)
+
+
+def test_sources_are_recorded_and_given_once_to_the_designer_and_to_the_audit_agent(
+    chat: Chat,
+) -> None:
+    """Proof: The owner's decision on sources (ADR-0016) says that the Designer and the Audit
+    Agent get the Searcher's list at the beginning, each once, and that the Logic Agent does not
+    get it. The code that carries it is the function `Router.run` in
+    `src/logic_agent_router/router.py` with `sourced` in `src/logic_agent_router/prompts.py`,
+    and the function `step` in `src/logic_agent_router/record.py`, which records the list as the
+    Searcher's answer.
+
+    Logic: The test plays a run with sources that has two versions, so the Designer gets three
+    texts and the Audit Agent two. It reads every printed text and the record of the run.
+
+    Justification: Without this test the list could be lost between the Searcher and the two
+    agents, could be sent again with every text, which the user pays for each time, or could
+    reach the Logic Agent, which judges only the logic of a statement.
+
+    Expected result: The first step asks the Searcher and the second the Designer. The first
+    text of the Designer and the first text of the Audit Agent hold the list once; no later
+    text of theirs and no text of the Logic Agent holds it. The record holds the list as the
+    answer of step 1, from the Searcher's agent to the Designer, and the texts in the record are
+    the printed ones.
+    """
+    played = play(
+        chat,
+        {
+            "research": [SOURCES],
+            "designer": [DRAFT, SECOND, CONFIRM_2],
+            "logic": [REPORT_CLEAN] * 5,
+            "audit": [OBJECTION, APPROVE_2],
+        },
+        sources="yes",
+    )
+    texts = {
+        position: [turn.text for turn in played.turns if turn.position == position]
+        for position in AGENTS
+    }
+    listed = SOURCES.removesuffix("\n")
+
+    assert [turn.position for turn in played.turns[:2]] == ["research", "designer"]
+    assert [text.count(listed) for text in texts["designer"]] == [1, 0, 0]
+    assert [text.count(listed) for text in texts["audit"]] == [1, 0]
+    assert not any(listed in text for text in texts["logic"])
+    entries = record(chat, played.run)
+    first = next(entry for entry in entries if entry["event"] == "answer")
+    assert (first["step"], first["answer"]) == (1, SOURCES)
+    assert first["from"] == {"position": "research", "agent": AGENTS["research"]}
+    assert first["to"]["position"] == "designer"
+    assert [entry["text"] for entry in entries if entry["event"] == "text"] == [
+        turn.text for turn in played.turns
+    ]
+
+
+def test_every_point_of_a_run_with_sources_begins_with_the_searcher_of_the_run(
+    chat: Chat,
+) -> None:
+    """Proof: The owner's decisions say that a run is the whole task and may get a point on a new
+    subject (ADR-0015), and that the two agents get acquainted with public knowledge on the
+    subject before they talk about it (ADR-0016). The code that carries it is the loop over the
+    points in `_replay` in `src/logic_agent_router/record.py`, which gives every point of a run
+    with sources its day, and with it a search.
+
+    Logic: The test plays the first point of a run with sources and gives the second point with
+    `next`. It reads the first output of the second point. Then it does the same in a run
+    without sources.
+
+    Justification: Without this test a later point on another subject could be discussed with
+    the sources of the first point only, or a run that the user started without sources could
+    begin to search in a later point.
+
+    Expected result: In the run with sources the second point begins with step 8 for the
+    position "research", on the model "haiku" with the effort "medium", for the agent that
+    searched in the first point, and the text holds the second task. In the run without sources
+    the second point begins with the Designer.
+    """
+    with_sources = play(chat, SHORTEST_RUN | {"research": [SOURCES]}, sources="yes").run
+
+    code, printed = chat.next_point(with_sources)
+    open_step = fields(printed)
+
+    assert code == 0
+    assert (open_step["STEP"], open_step["POSITION"]) == ("8", "research")
+    assert (open_step["MODEL"], open_step["EFFORT"]) == ("haiku", "medium")
+    assert open_step["AGENT"] == AGENTS["research"]
+    assert SECOND_TASK in open_step["TEXT"]
+
+    without_sources = play(chat, SHORTEST_RUN).run
+
+    code, printed = chat.next_point(without_sources)
+
+    assert code == 0
+    assert fields(printed)["POSITION"] == "designer"

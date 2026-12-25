@@ -1,6 +1,6 @@
 # ADR-0010: One data folder outside the project, protected by one command
 
-- **Status:** Proposed on 2026-12-25; waits for the owner
+- **Status:** Accepted by the owner on 2026-12-25
 
 ## Context
 The owner asked where the register is kept so that the design is right, and how it is protected without anyone

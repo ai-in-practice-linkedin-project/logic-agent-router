@@ -5,6 +5,8 @@ file. Only this script writes files, and it only adds lines to them: one shared 
 conversations, with every text and every answer of every run, and one shared register with a line
 for each start and each agreement. A line of a conversation names its sender and its addressee
 and k, the attempt number that the router counted.
+A run is a whole task (ADR-0015): `start` opens it with its first point, `next` adds the following
+point after an agreement, and the agents of the run stay for all its points.
 Every command replays the run from the recorded answers and stops at the first step that has none.
 The router is deterministic, so the same answers give the same path.
 """
@@ -31,8 +33,10 @@ REGISTER = "register.jsonl"
 CONVERSATIONS = "conversations.jsonl"
 # How much of the file of conversations is read at once, going back from its end (ADR-0012).
 PIECE = 64 * 1024
-Position = Literal["designer", "logic", "audit"]
+Position = Literal["research", "designer", "logic", "audit"]
+# The positions whose model the user chooses. The Searcher's model and effort are fixed (ADR-0016).
 POSITIONS: tuple[Position, ...] = ("designer", "logic", "audit")
+SEARCHER = {"model": "haiku", "effort": "medium"}
 TEXTS = (
     ("task", "the task"),
     ("start_question", "the start question"),
@@ -78,10 +82,10 @@ class _Run:
         if not lines:
             raise RecordError(f"no run {run_id} in {data}")
         self.head: dict[str, Any] = lines[0]
+        # The start is the first point of the task; every `next` adds one.
+        self.points = [line for line in lines if line["event"] in ("start", "point")]
         self.answers: list[dict[str, Any]] = [line for line in lines if line["event"] == "answer"]
-        self.agreed: dict[str, Any] | None = next(
-            (line for line in lines if line["event"] == "agreed"), None
-        )
+        self.agreed = [line for line in lines if line["event"] == "agreed"]
         self.texts = {line["step"] for line in lines if line["event"] == "text"}
         self.calls = 0
 
@@ -119,16 +123,16 @@ class _Client:
 def start(
     *,
     texts: Mapping[str, object],
-    point: int,
-    points: int,
+    sources: bool,
     models: Mapping[Position, str],
     data: Path | None = None,
     definition_path: Path = LOGIC_DEFINITION_PATH,
 ) -> str:
     """Open a run and return its first open step. Refuses when an input is missing.
 
-    `texts` holds the task, the start question and the answer to it, and may hold a brief for the
-    Designer and for the Audit Agent.
+    `texts` holds the task of the first point, the start question and the answer to it, and may
+    hold a brief for the Designer and for the Audit Agent. `sources` is the user's answer to
+    whether sources are looked for on the web; with it every point begins with the Searcher.
     """
     names = dict(TEXTS + BRIEFS)
     for key in texts:
@@ -138,8 +142,6 @@ def start(
         required = (key, name) in TEXTS
         if (required or key in texts) and not _filled(texts.get(key)):
             raise RecordError(f"missing input: {name}")
-    if not 1 <= point <= points:
-        raise RecordError("missing input: a point number between 1 and the number of points")
     for position in POSITIONS:
         if not models.get(position, "").strip():
             raise RecordError(f"missing input: the model for {position}")
@@ -149,7 +151,8 @@ def start(
     stamp = now.isoformat(timespec="seconds")
     run_id = f"{now:%Y%m%d-%H%M%S}-{token_hex(4)}"
     path = data / CONVERSATIONS
-    opening = {"point": point, "points": points, "models": dict(models)}
+    opening = {"models": dict(models), "sources": sources}
+    opening |= {"searcher": SEARCHER if sources else None}
     _append(
         data / REGISTER,
         {"time": stamp, "event": "start", "run": run_id, "title": _title(str(texts["task"]))}
@@ -157,6 +160,33 @@ def start(
         | _context(definition_path),
     )
     _append(path, {"run": run_id, "event": "start", "time": stamp} | opening | dict(texts))
+    return _advance(_Run(data, run_id), definition_path)
+
+
+def next_point(
+    run_id: str,
+    texts: Mapping[str, object],
+    *,
+    data: Path | None = None,
+    definition_path: Path = LOGIC_DEFINITION_PATH,
+) -> str:
+    """Add the next point of the task to the run and return its first open step.
+
+    `texts` holds the task of that point. The models, the briefs, the choice about sources and
+    the agents are those of the run. Refuses while the point before is not agreed.
+    """
+    for key in texts:
+        if key != "task":
+            raise RecordError(f"unknown input: {key}")
+    if not _filled(texts.get("task")):
+        raise RecordError("missing input: the task")
+    data = data or data_dir()
+    run = _Run(data, run_id)
+    if len(run.agreed) < len(run.points):
+        raise RecordError(f"point {len(run.points)} is not agreed yet")
+    point: dict[str, Any] = {"run": run_id, "event": "point", "point": len(run.points) + 1}
+    point["time"] = datetime.now(UTC).isoformat(timespec="seconds")
+    _append(run.path, point | {"task": texts["task"]})
     return _advance(_Run(data, run_id), definition_path)
 
 
@@ -174,10 +204,10 @@ def step(
     """
     data = data or data_dir()
     run = _Run(data, run_id)
-    if run.agreed is not None:
+    if len(run.agreed) == len(run.points):
         if agent_id:
-            raise RecordError("the run is finished")
-        return _closing(run_id, run.agreed)
+            raise RecordError("the point is agreed; `next` gives the next point")
+        return _closing(run_id, run.agreed[-1])
     if not agent_id:
         return _advance(run, definition_path)
     answer = answer.replace("\r\n", "\n").replace("\r", "\n")
@@ -185,7 +215,7 @@ def step(
         raise RecordError("no answer on standard input")
     waiting = _replay(run, definition_path)
     if not isinstance(waiting, _OpenStep):
-        raise RecordError("the run is finished")
+        raise RecordError("the point is agreed; `next` gives the next point")
     position = waiting.position
     if run.agents.get(position, agent_id) != agent_id:
         raise RecordError(f"{position} is agent {run.agents[position]} in this run")
@@ -208,34 +238,45 @@ def _addressee(
 ) -> dict[str, Any] | None:
     """The agent an answer goes to, read from the step that follows it.
 
-    A message of the Designer or of the Audit Agent goes to the Logic Agent; an approval goes
-    directly to the Designer. A report of the Logic Agent sends the message it judged on to its
-    addressee or back to its author. An answer that is asked for again, because it lacks the
-    required structure or a readable verdict, goes to nobody, and so does the last report, after
-    which comes the agreement.
+    The list of the Searcher goes to the Designer, whose text follows it; the Audit Agent gets
+    the same list in its first text, which the record holds. A message of the Designer or of
+    the Audit Agent goes to the Logic Agent, an approval included. A report of the Logic Agent
+    sends the message it judged on to its addressee or back to its author. An answer that is
+    asked for again, because it lacks the required structure or a readable verdict, goes to
+    nobody, and so does the last report, after which comes the agreement.
     """
     following = reached.position if isinstance(reached, _OpenStep) else None
     return None if following in (position, None) else run.party(following)
 
 
 def _replay(run: _Run, definition_path: Path) -> _OpenStep | Outcome:
-    """Go through the run with the recorded answers, up to the open step or to agreement."""
+    """Go through the run with the recorded answers, point after point.
+
+    Ends at the open step, or with the agreement on the last point.
+    """
     run.calls = 0
     router = Router(
         _Client(run, "designer"),
         _Client(run, "logic"),
         _Client(run, "audit"),
+        searcher=_Client(run, "research"),
         definition_path=definition_path,
     )
+    outcome: Outcome | None = None
     try:
-        return router.run(
-            run.run_id,
-            run.head["task"],
-            designer_brief=run.head.get("designer_brief", ""),
-            audit_brief=run.head.get("audit_brief", ""),
-        )
+        for point in run.points:
+            outcome = router.run(
+                run.run_id,
+                point["task"],
+                designer_brief=run.head.get("designer_brief", ""),
+                audit_brief=run.head.get("audit_brief", ""),
+                # The day the point was given, so that a replay builds the same text.
+                today=point["time"][:10] if run.head["sources"] else "",
+            )
     except _OpenStep as open_step:
         return open_step
+    assert outcome is not None
+    return outcome
 
 
 def _advance(run: _Run, definition_path: Path, reached: _OpenStep | Outcome | None = None) -> str:
@@ -246,25 +287,30 @@ def _advance(run: _Run, definition_path: Path, reached: _OpenStep | Outcome | No
         if reached.number not in run.texts:
             text = {"run": run.run_id, "event": "text", "step": reached.number, "k": reached.k}
             _append(run.path, text | {"to": run.party(reached.position), "text": reached.text})
+        searching = reached.position == "research"
+        model = SEARCHER["model"] if searching else run.head["models"][reached.position]
         return "\n".join(
             [
                 f"RUN: {run.run_id}",
                 f"STEP: {reached.number}",
                 f"POSITION: {reached.position}",
-                f"MODEL: {run.head['models'][reached.position]}",
+                f"MODEL: {model}",
+                *([f"EFFORT: {SEARCHER['effort']}"] if searching else []),
                 f"AGENT: {run.agents.get(reached.position, 'NEW')}",
                 "TEXT:",
                 reached.text,
             ]
         )
     stamp = datetime.now(UTC).isoformat(timespec="seconds")
-    agreed: dict[str, Any] = {"run": run.run_id, "event": "agreed", "time": stamp}
+    point = len(run.points)
+    agreed: dict[str, Any] = {"run": run.run_id, "event": "agreed", "point": point, "time": stamp}
     agreed |= {"version": reached.version, "result": reached.agreed_proposal}
     _append(run.path, agreed)
+    entry: dict[str, Any] = {"time": stamp, "event": "agreed", "run": run.run_id, "point": point}
+    entry |= {"version": reached.version, "steps": len(run.answers)}
     _append(
         run.data / REGISTER,
-        {"time": stamp, "event": "agreed", "run": run.run_id, "version": reached.version}
-        | {"steps": len(run.answers), "sha256": _digest(b"".join(_lines_of(run.path, run.run_id)))},
+        entry | {"sha256": _digest(b"".join(_lines_of(run.path, run.run_id)))},
     )
     return _closing(run.run_id, agreed)
 
