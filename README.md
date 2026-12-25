@@ -62,14 +62,14 @@ uv run python -m logic_agent_router step --run <run folder> --agent-id <id>
 - `step --agent-id <id>` takes that agent's answer, unchanged, from standard input (UTF-8), records
   it together with the id and prints the next step. It refuses an empty answer, an answer from
   another agent than the one that holds the position, and an agent that holds another position. A
-  refusal prints `REFUSED: ...`, ends with exit code 1 and changes nothing. Without `--agent-id` the
-  command reads nothing and prints the open step again.
+  refusal prints `REFUSED: ...` and ends with exit code 1. Without `--agent-id` the command reads
+  nothing and prints the open step again.
 - After agreement the command prints `STATUS: agreed`, the version and the path of `result.md`. That
   file holds the agreed proposal unchanged and does not exist before agreement.
 - The record of a run is the folder `runs/<run id>/`, ignored by Git: the task, the start question
   and its answer, every text the router built, every answer and `run.json`. The script writes all of
-  it itself, for audit. Every command replays the run from the recorded answers, so a record changed
-  afterwards is refused.
+  it itself, for audit. While a run is open, each command replays it from the recorded answers to
+  find the open step.
 
 ## Development
 
