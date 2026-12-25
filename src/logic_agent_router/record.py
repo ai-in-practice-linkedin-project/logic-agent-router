@@ -1,24 +1,44 @@
 """Run record: a chat session carries the texts, the router leads the run.
 
-The texts travel in the command's output and the answers on its standard input. Only this script
-writes files: the record of the run. Every command replays the run from the recorded answers and
-stops at the first step that has none. The router is deterministic, so the same answers give the
-same path.
+The texts travel in the command's output and the answers on its standard input; no message is a
+file. Only this script writes files, and it only adds lines to them: one shared file of
+conversations, with every text and every answer of every run, and one shared register with a line
+for each start and each agreement. A line of a conversation names its sender and its addressee
+and k, the attempt number that the router counted.
+Every command replays the run from the recorded answers and stops at the first step that has none.
+The router is deterministic, so the same answers give the same path.
 """
 
+import getpass
 import hashlib
 import json
+import os
+import platform
+import re
+import subprocess
+import sys
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from secrets import token_hex
 from typing import Any, Literal
 
-from logic_agent_router.router import LOGIC_DEFINITION_PATH, Router
+from logic_agent_router.router import LOGIC_DEFINITION_PATH, Outcome, Router
 from logic_agent_router.schemas import AnalysisRequest, AnalysisResponse
 
-RUNS_DIR = Path(__file__).resolve().parents[2] / "runs"
+ROUTER_ROOT = Path(__file__).resolve().parents[2]
+REGISTER = "register.jsonl"
+CONVERSATIONS = "conversations.jsonl"
+# How much of the file of conversations is read at once, going back from its end (ADR-0012).
+PIECE = 64 * 1024
 Position = Literal["designer", "logic", "audit"]
 POSITIONS: tuple[Position, ...] = ("designer", "logic", "audit")
+TEXTS = (
+    ("task", "the task"),
+    ("start_question", "the start question"),
+    ("start_answer", "the answer to the start question"),
+)
+BRIEFS = (("designer_brief", "the Designer brief"), ("audit_brief", "the Audit Agent brief"))
 
 
 class RecordError(ValueError):
@@ -28,43 +48,62 @@ class RecordError(ValueError):
 class _OpenStep(Exception):
     """The run waits for the answer to this step."""
 
-    def __init__(self, number: int, position: Position) -> None:
+    def __init__(self, number: int, position: Position, text: str, k: int) -> None:
         super().__init__(f"step {number} waits for {position}")
         self.number = number
         self.position = position
+        self.text = text
+        self.k = k
+
+
+def data_dir() -> Path:
+    """The folder of the register and the conversations. It lies outside every project folder."""
+    given = os.environ.get("LOGIC_AGENT_ROUTER_DATA")
+    if given:
+        return Path(given)
+    if sys.platform == "win32":
+        return Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "logic-agent-router"
+    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(state) / "logic-agent-router"
 
 
 class _Run:
-    def __init__(self, folder: Path) -> None:
-        self.folder = folder
-        if not (folder / "run.json").is_file():
-            raise RecordError(f"no run record in {folder}")
-        self.meta: dict[str, Any] = json.loads(_read(folder / "run.json"))
-        self._calls = 0
+    """One run, read from its lines in the file of conversations."""
 
-    def save(self) -> None:
-        _write(self.folder / "run.json", json.dumps(self.meta, indent=2) + "\n")
+    def __init__(self, data: Path, run_id: str) -> None:
+        self.data = data
+        self.run_id = run_id
+        self.path = data / CONVERSATIONS
+        lines = [json.loads(line) for line in _lines_of(self.path, run_id)]
+        if not lines:
+            raise RecordError(f"no run {run_id} in {data}")
+        self.head: dict[str, Any] = lines[0]
+        self.answers: list[dict[str, Any]] = [line for line in lines if line["event"] == "answer"]
+        self.agreed: dict[str, Any] | None = next(
+            (line for line in lines if line["event"] == "agreed"), None
+        )
+        self.texts = {line["step"] for line in lines if line["event"] == "text"}
+        self.calls = 0
 
-    def files(self, number: int, position: str) -> tuple[Path, Path]:
-        steps = self.folder / "steps"
-        return steps / f"{number:03d}-{position}-in.md", steps / f"{number:03d}-{position}-out.md"
+    @property
+    def agents(self) -> dict[str, str]:
+        """The agent of every position that has answered."""
+        return {line["from"]["position"]: line["from"]["agent"] for line in self.answers}
+
+    def party(self, position: str) -> dict[str, str | None]:
+        """A position with its agent. An agent has no id before its first answer."""
+        return {"position": position, "agent": self.agents.get(position)}
 
     def answer(self, position: Position, request: AnalysisRequest) -> AnalysisResponse:
-        self._calls += 1
-        number = self._calls
-        text_file, answer_file = self.files(number, position)
-        if not text_file.exists():
-            _write(text_file, request.input_text)
-        elif _read(text_file) != request.input_text:
-            raise RecordError(f"the run record was changed: {text_file.name}")
-        steps: list[dict[str, Any]] = self.meta["steps"]
-        if number > len(steps):
-            raise _OpenStep(number, position)
-        answer = _read(answer_file) if answer_file.is_file() else ""
-        if _digest(answer) != steps[number - 1]["sha256"]:
-            raise RecordError(f"the run record was changed: {answer_file.name}")
+        self.calls += 1
+        number = self.calls
+        if number > len(self.answers):
+            raise _OpenStep(number, position, request.input_text, request.k)
         return AnalysisResponse(
-            task_id=request.task_id, decision="needs_review", confidence=0.0, rationale=answer
+            task_id=request.task_id,
+            decision="needs_review",
+            confidence=0.0,
+            rationale=self.answers[number - 1]["answer"],
         )
 
 
@@ -79,99 +118,109 @@ class _Client:
 
 def start(
     *,
-    task_file: Path,
-    start_question_file: Path,
-    start_answer_file: Path,
+    texts: Mapping[str, object],
     point: int,
     points: int,
-    models: dict[Position, str],
-    designer_brief_file: Path | None = None,
-    audit_brief_file: Path | None = None,
-    runs_dir: Path = RUNS_DIR,
+    models: Mapping[Position, str],
+    data: Path | None = None,
     definition_path: Path = LOGIC_DEFINITION_PATH,
 ) -> str:
-    """Create a run record and return its first open step. Refuses when an input is missing."""
-    texts = {
-        "task.md": _required(task_file, "the task"),
-        "start-question.md": _required(start_question_file, "the start question"),
-        "start-answer.md": _required(start_answer_file, "the answer to the start question"),
-    }
-    if designer_brief_file is not None:
-        texts["designer-brief.md"] = _required(designer_brief_file, "the Designer brief")
-    if audit_brief_file is not None:
-        texts["audit-brief.md"] = _required(audit_brief_file, "the Audit Agent brief")
+    """Open a run and return its first open step. Refuses when an input is missing.
+
+    `texts` holds the task, the start question and the answer to it, and may hold a brief for the
+    Designer and for the Audit Agent.
+    """
+    names = dict(TEXTS + BRIEFS)
+    for key in texts:
+        if key not in names:
+            raise RecordError(f"unknown input: {key}")
+    for key, name in TEXTS + BRIEFS:
+        required = (key, name) in TEXTS
+        if (required or key in texts) and not _filled(texts.get(key)):
+            raise RecordError(f"missing input: {name}")
     if not 1 <= point <= points:
         raise RecordError("missing input: a point number between 1 and the number of points")
     for position in POSITIONS:
         if not models.get(position, "").strip():
             raise RecordError(f"missing input: the model for {position}")
 
+    data = data or data_dir()
     now = datetime.now(UTC)
-    run_id = f"{now:%Y%m%d-%H%M%S}-{token_hex(2)}"
-    folder = runs_dir / run_id
-    (folder / "steps").mkdir(parents=True)
-    for name, text in texts.items():
-        _write(folder / name, text)
-    meta = {
-        "run_id": run_id,
-        "started": now.isoformat(timespec="seconds"),
-        "point": point,
-        "points": points,
-        "models": models,
-        "agents": {},
-        "steps": [],
-        "open": None,
-        "state": "open",
-        "version": None,
-    }
-    _write(folder / "run.json", json.dumps(meta, indent=2) + "\n")
-    return _advance(folder, definition_path)
+    stamp = now.isoformat(timespec="seconds")
+    run_id = f"{now:%Y%m%d-%H%M%S}-{token_hex(4)}"
+    path = data / CONVERSATIONS
+    opening = {"point": point, "points": points, "models": dict(models)}
+    _append(
+        data / REGISTER,
+        {"time": stamp, "event": "start", "run": run_id, "title": _title(str(texts["task"]))}
+        | opening
+        | _context(definition_path),
+    )
+    _append(path, {"run": run_id, "event": "start", "time": stamp} | opening | dict(texts))
+    return _advance(_Run(data, run_id), definition_path)
 
 
 def step(
-    folder: Path,
+    run_id: str,
     agent_id: str | None = None,
     answer: str = "",
     *,
+    data: Path | None = None,
     definition_path: Path = LOGIC_DEFINITION_PATH,
 ) -> str:
     """Record `answer` as the answer of `agent_id` to the open step and return the next open step.
 
     Without an agent id nothing is recorded and the open step is returned again.
     """
-    run = _Run(folder)
-    if run.meta["state"] == "agreed":
+    data = data or data_dir()
+    run = _Run(data, run_id)
+    if run.agreed is not None:
         if agent_id:
             raise RecordError("the run is finished")
-        return _closing(run)
+        return _closing(run_id, run.agreed)
     if not agent_id:
-        return _advance(folder, definition_path)
+        return _advance(run, definition_path)
     answer = answer.replace("\r\n", "\n").replace("\r", "\n")
     if not answer.strip():
         raise RecordError("no answer on standard input")
-    number, position = run.meta["open"]["number"], run.meta["open"]["position"]
-    agents: dict[str, str] = run.meta["agents"]
-    if agents.get(position, agent_id) != agent_id:
-        raise RecordError(f"{position} is agent {agents[position]} in this run")
-    if any(held == agent_id for other, held in agents.items() if other != position):
+    waiting = _replay(run, definition_path)
+    if not isinstance(waiting, _OpenStep):
+        raise RecordError("the run is finished")
+    position = waiting.position
+    if run.agents.get(position, agent_id) != agent_id:
+        raise RecordError(f"{position} is agent {run.agents[position]} in this run")
+    if any(held == agent_id for other, held in run.agents.items() if other != position):
         raise RecordError(f"agent {agent_id} holds another position in this run")
-    agents[position] = agent_id
-    _write(run.files(number, position)[1], answer)
-    run.meta["steps"].append(
-        {
-            "number": number,
-            "position": position,
-            "agent": agent_id,
-            "answered": datetime.now(UTC).isoformat(timespec="seconds"),
-            "sha256": _digest(answer),
-        }
-    )
-    run.save()
-    return _advance(folder, definition_path)
+    given: dict[str, Any] = {"run": run_id, "event": "answer", "step": waiting.number}
+    given["k"] = waiting.k
+    given["time"] = datetime.now(UTC).isoformat(timespec="seconds")
+    given["from"] = {"position": position, "agent": agent_id}
+    run.answers.append(given | {"answer": answer})
+    reached = _replay(run, definition_path)
+    given["to"] = _addressee(run, position, reached)
+    given["answer"] = answer
+    _append(run.path, given)
+    return _advance(run, definition_path, reached)
 
 
-def _advance(folder: Path, definition_path: Path) -> str:
-    run = _Run(folder)
+def _addressee(
+    run: _Run, position: Position, reached: _OpenStep | Outcome
+) -> dict[str, Any] | None:
+    """The agent an answer goes to, read from the step that follows it.
+
+    A message of the Designer or of the Audit Agent goes to the Logic Agent; an approval goes
+    directly to the Designer. A report of the Logic Agent sends the message it judged on to its
+    addressee or back to its author. An answer that is asked for again, because it lacks the
+    required structure or a readable verdict, goes to nobody, and so does the last report, after
+    which comes the agreement.
+    """
+    following = reached.position if isinstance(reached, _OpenStep) else None
+    return None if following in (position, None) else run.party(following)
+
+
+def _replay(run: _Run, definition_path: Path) -> _OpenStep | Outcome:
+    """Go through the run with the recorded answers, up to the open step or to agreement."""
+    run.calls = 0
     router = Router(
         _Client(run, "designer"),
         _Client(run, "logic"),
@@ -179,61 +228,193 @@ def _advance(folder: Path, definition_path: Path) -> str:
         definition_path=definition_path,
     )
     try:
-        outcome = router.run(
-            run.meta["run_id"],
-            _read(folder / "task.md"),
-            designer_brief=_optional(folder / "designer-brief.md"),
-            audit_brief=_optional(folder / "audit-brief.md"),
+        return router.run(
+            run.run_id,
+            run.head["task"],
+            designer_brief=run.head.get("designer_brief", ""),
+            audit_brief=run.head.get("audit_brief", ""),
         )
     except _OpenStep as open_step:
-        number, position = open_step.number, open_step.position
-        run.meta["open"] = {"number": number, "position": position}
-        run.save()
+        return open_step
+
+
+def _advance(run: _Run, definition_path: Path, reached: _OpenStep | Outcome | None = None) -> str:
+    """Print the open step, recording its text once, or record and print the agreement."""
+    if reached is None:
+        reached = _replay(run, definition_path)
+    if isinstance(reached, _OpenStep):
+        if reached.number not in run.texts:
+            text = {"run": run.run_id, "event": "text", "step": reached.number, "k": reached.k}
+            _append(run.path, text | {"to": run.party(reached.position), "text": reached.text})
         return "\n".join(
             [
-                f"RUN: {folder}",
-                f"STEP: {number}",
-                f"POSITION: {position}",
-                f"MODEL: {run.meta['models'][position]}",
-                f"AGENT: {run.meta['agents'].get(position, 'NEW')}",
+                f"RUN: {run.run_id}",
+                f"STEP: {reached.number}",
+                f"POSITION: {reached.position}",
+                f"MODEL: {run.head['models'][reached.position]}",
+                f"AGENT: {run.agents.get(reached.position, 'NEW')}",
                 "TEXT:",
-                _read(run.files(number, position)[0]),
+                reached.text,
             ]
         )
-    _write(folder / "result.md", outcome.agreed_proposal)
-    run.meta.update(state="agreed", version=outcome.version, open=None)
-    run.save()
-    return _closing(run)
+    stamp = datetime.now(UTC).isoformat(timespec="seconds")
+    agreed: dict[str, Any] = {"run": run.run_id, "event": "agreed", "time": stamp}
+    agreed |= {"version": reached.version, "result": reached.agreed_proposal}
+    _append(run.path, agreed)
+    _append(
+        run.data / REGISTER,
+        {"time": stamp, "event": "agreed", "run": run.run_id, "version": reached.version}
+        | {"steps": len(run.answers), "sha256": _digest(b"".join(_lines_of(run.path, run.run_id)))},
+    )
+    return _closing(run.run_id, agreed)
 
 
-def _closing(run: _Run) -> str:
+def _closing(run_id: str, agreed: Mapping[str, Any]) -> str:
     return "\n".join(
         [
-            f"RUN: {run.folder}",
+            f"RUN: {run_id}",
             "STATUS: agreed",
-            f"VERSION: {run.meta['version']}",
-            f"RESULT: {run.folder / 'result.md'}",
+            f"VERSION: {agreed['version']}",
+            "RESULT:",
+            agreed["result"],
         ]
     )
 
 
-def _required(path: Path, name: str) -> str:
-    if not path.is_file() or not _read(path).strip():
-        raise RecordError(f"missing input: {name}")
-    return _read(path)
+def _lines_of(path: Path, run_id: str) -> list[bytes]:
+    """The lines of one run in the file of conversations, read from the end of the file.
+
+    Several runs add their lines to the same file, so the lines of a run lie between those of
+    others: a line is taken by the run it names, never by its place. An open run is recent, so
+    its lines lie near the end. Reading goes back from the end, piece by piece, and stops at the
+    line of the run's start; what lies before that line is not read.
+    """
+    if not re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{8}", run_id) or not path.is_file():
+        return []
+    mark = f'{{"run": "{run_id}", '.encode()
+    opening = mark + b'"event": "start", '
+    found: list[bytes] = []
+    with path.open("rb") as conversations:
+        position = conversations.seek(0, os.SEEK_END)
+        rest = b""
+        while position > 0:
+            size = min(PIECE, position)
+            position -= size
+            conversations.seek(position)
+            lines = (conversations.read(size) + rest).split(b"\n")
+            # The first part may begin in the piece before. The last part is empty, or it is a
+            # line of another run that is being written at this moment.
+            if position > 0:
+                rest = lines[0] + b"\n" if len(lines) > 1 else lines[0]
+                lines = lines[1:]
+            for line in reversed(lines[:-1]):
+                if line.startswith(mark):
+                    found.append(line + b"\n")
+                    if line.startswith(opening):
+                        return found[::-1]
+    return found[::-1]
 
 
-def _optional(path: Path) -> str:
-    return _read(path) if path.is_file() else ""
+def _context(definition_path: Path) -> dict[str, Any]:
+    """Who started the run, from where, and with which versions; for the register."""
+    here = Path.cwd()
+    definition = definition_path.read_bytes() if definition_path.is_file() else None
+    return {
+        "session": os.environ.get("CLAUDE_CODE_SESSION_ID"),
+        "folder": str(here),
+        "repository": _git(here, "rev-list", "--max-parents=0", "HEAD"),
+        "router": _git(ROUTER_ROOT, "rev-parse", "HEAD"),
+        "definition": {
+            "file": definition_path.name,
+            "sha256": None if definition is None else _digest(definition),
+        },
+        "account": getpass.getuser(),
+        "host": platform.node(),
+    }
 
 
-def _read(path: Path) -> str:
-    return path.read_text(encoding="utf-8")
+def _git(folder: Path, *arguments: str) -> str | None:
+    """The first word that a Git command prints in `folder`, or None when there is none."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(folder), *arguments],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    words = done.stdout.split()
+    return words[0] if done.returncode == 0 and words else None
 
 
-def _write(path: Path, text: str) -> None:
-    path.write_text(text, encoding="utf-8", newline="\n")
+def _title(task: str) -> str:
+    """The first line of the task that holds text, for searching the register."""
+    return next((line.strip() for line in task.splitlines() if line.strip()), "")[:120]
 
 
-def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+def _filled(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _digest(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def _append(path: Path, entry: Mapping[str, Any]) -> None:
+    """Add one line to the end of a file. The file is opened only for adding, never rewritten."""
+    line = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _add_bytes(path, line)
+    except OSError as error:
+        raise RecordError(f"cannot write {path}: {error.strerror or error}") from error
+
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    def _add_bytes(path: Path, line: bytes) -> None:
+        """Open with the right to add data only, so it also works on a protected register."""
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        kernel.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
+        kernel.WriteFile.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPCVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.LPVOID,
+        ]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        add_data, share_read_write, open_always, normal = 0x0004, 0x0003, 4, 0x80
+        handle = kernel.CreateFileW(
+            str(path), add_data, share_read_write, None, open_always, normal, None
+        )
+        if handle is None or handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            written = wintypes.DWORD()
+            if not kernel.WriteFile(handle, line, len(line), ctypes.byref(written), None):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            kernel.CloseHandle(handle)
+
+else:
+
+    def _add_bytes(path: Path, line: bytes) -> None:
+        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(descriptor, line)
+        finally:
+            os.close(descriptor)

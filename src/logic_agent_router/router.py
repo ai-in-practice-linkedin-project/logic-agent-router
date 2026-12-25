@@ -136,14 +136,14 @@ class Router:
             if previous is not None:
                 prompt = prompts.correction(k, *previous)
             trace = f"{task_id}:{len(log) + 1}"
-            message = self._message(f"{trace}:{sender}", sender, briefs[sender], prompt)
+            message = self._message(f"{trace}:{sender}", sender, briefs[sender], prompt, k)
             if skip_gate is not None and skip_gate(message):
                 log.append(
                     Submission(sender=sender, k=k, message=message.text, report="", delivered=True)
                 )
                 return message
             gate = prompts.gate(self._definition, k, message, previous)
-            report = self._report(f"{trace}:logic", gate)
+            report = self._report(f"{trace}:logic", gate, k)
             log.append(
                 Submission(
                     sender=sender,
@@ -158,27 +158,28 @@ class Router:
             previous = (message, report)
         raise AssertionError("unreachable: count() never ends")
 
-    def _message(self, trace: str, sender: Sender, brief: str, prompt: str) -> Message:
+    def _message(self, trace: str, sender: Sender, brief: str, prompt: str, k: int) -> Message:
         """Ask the sender until its answer has the message structure."""
         while True:
-            answer = _ask(self._senders[sender], trace, prompts.briefed(brief, prompt))
+            answer = _ask(self._senders[sender], trace, prompts.briefed(brief, prompt), k)
             try:
                 return parse_message(answer)
             except ProtocolError:
                 prompt = prompts.malformed_message()
 
-    def _report(self, trace: str, prompt: str) -> LogicReport:
+    def _report(self, trace: str, prompt: str, k: int) -> LogicReport:
         """Ask the Logic Agent until its report has a readable verdict."""
         while True:
-            answer = _ask(self._logic, trace, prompt)
+            answer = _ask(self._logic, trace, prompt, k)
             try:
                 return parse_report(answer)
             except ProtocolError:
                 prompt = prompts.malformed_report()
 
 
-def _ask(client: AnalysisClient, task_id: str, prompt: str) -> str:
-    return client.analyze(AnalysisRequest(task_id=task_id, input_text=prompt)).rationale
+def _ask(client: AnalysisClient, task_id: str, prompt: str, k: int) -> str:
+    """Ask an agent. The request carries k, the attempt number the router counted."""
+    return client.analyze(AnalysisRequest(task_id=task_id, input_text=prompt, k=k)).rationale
 
 
 def _outcome(version: int, log: list[Submission], agreed: Message) -> Outcome:

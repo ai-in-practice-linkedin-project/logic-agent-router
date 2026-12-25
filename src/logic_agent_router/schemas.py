@@ -8,6 +8,7 @@ class AnalysisRequest(BaseModel):
 
     task_id: str = Field(..., min_length=1, description="Unique identifier for tracing.")
     input_text: str = Field(..., min_length=1)
+    k: int = Field(default=1, ge=1, description="The router's attempt number of the message.")
 
 
 class AnalysisResponse(BaseModel):
