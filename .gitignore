@@ -22,3 +22,6 @@ build/
 
 # Local distribution archives
 /release/
+
+# Run records of chat sessions
+/runs/

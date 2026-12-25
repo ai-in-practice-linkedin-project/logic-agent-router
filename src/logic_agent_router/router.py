@@ -17,6 +17,7 @@ from logic_agent_router import prompts
 from logic_agent_router.protocol import (
     LogicReport,
     Message,
+    ProtocolError,
     approves,
     confirms,
     parse_message,
@@ -127,22 +128,22 @@ class Router:
 
         Every new message starts at k = 1; k grows only when the Logic Agent fails it, and has no
         limit. Returns the unchanged message once it passes. A message for which `skip_gate` is
-        true is delivered without the gate and logged with an empty report.
+        true is delivered without the gate and logged with an empty report. An answer without the
+        required structure goes back to its author and is not an attempt.
         """
         previous: tuple[Message, LogicReport] | None = None
         for k in count(1):
             if previous is not None:
                 prompt = prompts.correction(k, *previous)
             trace = f"{task_id}:{len(log) + 1}"
-            sent = prompts.briefed(briefs[sender], prompt)
-            message = parse_message(_ask(self._senders[sender], f"{trace}:{sender}", sent))
+            message = self._message(f"{trace}:{sender}", sender, briefs[sender], prompt)
             if skip_gate is not None and skip_gate(message):
                 log.append(
                     Submission(sender=sender, k=k, message=message.text, report="", delivered=True)
                 )
                 return message
             gate = prompts.gate(self._definition, k, message, previous)
-            report = parse_report(_ask(self._logic, f"{trace}:logic", gate))
+            report = self._report(f"{trace}:logic", gate)
             log.append(
                 Submission(
                     sender=sender,
@@ -156,6 +157,24 @@ class Router:
                 return message
             previous = (message, report)
         raise AssertionError("unreachable: count() never ends")
+
+    def _message(self, trace: str, sender: Sender, brief: str, prompt: str) -> Message:
+        """Ask the sender until its answer has the message structure."""
+        while True:
+            answer = _ask(self._senders[sender], trace, prompts.briefed(brief, prompt))
+            try:
+                return parse_message(answer)
+            except ProtocolError:
+                prompt = prompts.malformed_message()
+
+    def _report(self, trace: str, prompt: str) -> LogicReport:
+        """Ask the Logic Agent until its report has a readable verdict."""
+        while True:
+            answer = _ask(self._logic, trace, prompt)
+            try:
+                return parse_report(answer)
+            except ProtocolError:
+                prompt = prompts.malformed_report()
 
 
 def _ask(client: AnalysisClient, task_id: str, prompt: str) -> str:
