@@ -7,9 +7,9 @@ only what routing depends on. Who an agent is comes from the optional brief of t
 from logic_agent_router.protocol import LogicReport, Message
 
 MESSAGE_FORMAT = """Answer with one message in exactly this structure, with nothing before it:
-PROOF: <what the message rests on>
-ACTION: <what is proposed or done>
-RESULT: <the outcome>"""
+PROOF: <the evidence that the actions below bring the result below>
+ACTION: <the actions that will be taken>
+RESULT: <the effect expected from those actions>"""
 
 
 def gate(
@@ -39,6 +39,26 @@ def correction(k: int, message: Message, report: LogicReport) -> str:
             _block("YOUR MESSAGE", message.text),
             _block("LOGIC REPORT", report.text),
         ]
+    )
+
+
+def malformed_message() -> str:
+    """Author of an answer without the message structure: a fixed notice and the structure."""
+    return "\n\n".join(
+        [
+            "Your answer was not passed on, because it does not have the required structure. "
+            "Send it again.",
+            MESSAGE_FORMAT,
+        ]
+    )
+
+
+def malformed_report() -> str:
+    """Logic Agent after a report without a readable verdict: a fixed notice and the rule."""
+    return (
+        'Your report was not read. Its header, the part before the first "## " heading, must have '
+        'exactly one "Verdict:" line with PASS or FAIL and exactly one "go_signal:" line with '
+        "TRUE or FALSE, and the two must agree. Send the report again."
     )
 
 
